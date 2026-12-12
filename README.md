@@ -22,7 +22,9 @@ conversation: a follow-up feeds only the new turn.
 
 ## Files
 
-    bonsai.c      the engine, the llm_ C API, the server, main()
+    bonsai.c      the engine, the llm_ C API, the server, main();
+                  -DBLAS uses cblas_sgemm for prefill (Accelerate on
+                  Apple, on by default there; OpenBLAS elsewhere)
     bonsai.h      the C API
     bonsai.swift  the app for macOS and iOS
     index.html    the chat page

@@ -26,9 +26,15 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
-        TARGETED_DEVICE_FAMILY: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: >-
+          UIInterfaceOrientationPortrait
+          UIInterfaceOrientationPortraitUpsideDown
+          UIInterfaceOrientationLandscapeLeft
+          UIInterfaceOrientationLandscapeRight
         MARKETING_VERSION: "1.0"
         CURRENT_PROJECT_VERSION: "1"
         GCC_C_LANGUAGE_STANDARD: c11
         GCC_OPTIMIZATION_LEVEL: "3"
-        OTHER_CFLAGS: -ffp-contract=fast -DNO_MAIN
+        OTHER_CFLAGS: -ffp-contract=fast -DNO_MAIN -DBLAS
+        OTHER_LDFLAGS: -framework Accelerate

@@ -182,6 +182,7 @@ final class Chat {
                 let status = llm_ladder(engine, depths, 1, 600)
                 print(status == 0 ? "done" : "failed")
                 fflush(stdout)
+                exit(status)
             }
         }
     }

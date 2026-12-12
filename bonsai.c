@@ -14,6 +14,12 @@
 #ifdef __APPLE__
 #include <sys/sysctl.h>
 #endif
+#if defined(BLAS) && defined(__APPLE__)
+#define ACCELERATE_NEW_LAPACK
+#include <Accelerate/Accelerate.h>
+#elif defined(BLAS)
+#include <cblas.h>
+#endif
 
 #ifndef BONSAI_FLAGS
 #define BONSAI_FLAGS ""
@@ -22,7 +28,8 @@
 enum { BLOCK = 128, BLOCK_BYTES = 28, PACKED = 26, VALUES = 256, F32 = 0,
        PTQ1_0 = 143, STRING = 8, ARRAY = 9, I32 = 5, WORD = 256, NAME = 96,
        WIDTHS = 8, CONTEXT = 65536, SPINS = 100000, READ = 512,
-       WRITE = 128, CHUNK = 128, TILE = 4, PIECE = 256 };
+       WRITE = 128, CHUNK = 128, TILE = 4, PIECE = 256, SMALL = 65536,
+       SLAB = 512 };
 
 static const int32_t scalar_bytes[13] = { 1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8,
                                           8, 8 };
@@ -172,6 +179,7 @@ struct llm {
     const float * output_norm;
     float trit[5][VALUES];
     float * lut;
+    float * slab;
     float * block;
     struct pick * picks;
     struct work work;
@@ -271,6 +279,63 @@ static void table_close(struct table * t) {
     free(t->value);
 }
 
+static const uint8_t * span_end(const uint8_t * p, const uint8_t * end,
+                                uint64_t bytes) {
+    return p != NULL && p <= end && bytes <= (uint64_t)(end - p) ?
+           p + bytes : NULL;
+}
+
+static const uint8_t * value_end(const uint8_t * p, const uint8_t * end,
+                                 uint32_t type);
+
+static const uint8_t * array_end(const uint8_t * p, const uint8_t * end) {
+    const uint8_t * at = span_end(p, end, 12);
+    const uint32_t type = at != NULL ? le32(p) : 0;
+    const uint64_t count = at != NULL ? le64(p + 4) : 0;
+    const uint64_t size = type < 13 ? (uint64_t)scalar_bytes[type] : 0;
+    if (at != NULL && size > 0) {
+        at = count <= (uint64_t)(end - at) / size ? at + count * size : NULL;
+    }
+    for (uint64_t i = 0; at != NULL && size == 0 && i < count; i++) {
+        at = value_end(at, end, type);
+    }
+    return at;
+}
+
+static const uint8_t * value_end(const uint8_t * p, const uint8_t * end,
+                                 uint32_t type) {
+    const uint8_t * body = type == STRING ? span_end(p, end, 8) : NULL;
+    const uint8_t * at = NULL;
+    if (type == STRING) {
+        at = body != NULL ? span_end(body, end, le64(p)) : NULL;
+    } else if (type == ARRAY) {
+        at = array_end(p, end);
+    } else if (type < 13 && scalar_bytes[type] > 0) {
+        at = span_end(p, end, (uint64_t)scalar_bytes[type]);
+    }
+    return at;
+}
+
+static bool gguf_valid(const struct llm * m) {
+    const uint8_t * end = m->file + m->size;
+    const uint64_t pairs = le64(m->file + 16);
+    const uint64_t tensors = le64(m->file + 8);
+    const uint8_t * at = m->file + 24;
+    for (uint64_t i = 0; at != NULL && i < pairs; i++) {
+        const uint8_t * key = value_end(at, end, STRING);
+        const uint8_t * typed = span_end(key, end, 4);
+        at = typed != NULL ? value_end(typed, end, le32(key)) : NULL;
+    }
+    for (uint64_t i = 0; at != NULL && i < tensors; i++) {
+        const uint8_t * name = value_end(at, end, STRING);
+        const uint8_t * shape = span_end(name, end, 4);
+        const uint32_t dims = shape != NULL ? le32(name) : 0;
+        at = shape != NULL && dims <= 4 ?
+             span_end(shape, end, (uint64_t)dims * 8 + 12) : NULL;
+    }
+    return at != NULL;
+}
+
 static void value_skip(struct llm * m, uint32_t type);
 
 static void array_skip(struct llm * m) {
@@ -322,11 +387,12 @@ static void merges_read(struct llm * m) {
 
 static void types_read(struct llm * m) {
     const uint64_t count = le64(m->cursor + 4);
+    const bool typed = le32(m->cursor) == I32;
     m->token_type = calloc((size_t)count + 1, sizeof(int32_t));
-    for (uint64_t i = 0; i < count && m->token_type != NULL; i++) {
+    for (uint64_t i = 0; typed && i < count && m->token_type != NULL; i++) {
         m->token_type[i] = (int32_t)le32(m->cursor + 12 + i * 4);
     }
-    m->faults += m->token_type != NULL ? 0 : 1;
+    m->faults += typed && m->token_type != NULL ? 0 : 1;
 }
 
 static void widths_read(struct llm * m) {
@@ -427,7 +493,7 @@ static const uint8_t * tensor(struct llm * m, const char * format,
                               int64_t out) {
     char name[NAME];
     const uint8_t * p = m->infos;
-    const uint8_t * found = NULL;
+    uint64_t found = UINT64_MAX;
     snprintf(name, sizeof name, format, layer);
     for (uint64_t i = 0; i < m->tensor_count; i++) {
         const uint64_t size = le64(p);
@@ -439,21 +505,21 @@ static const uint8_t * tensor(struct llm * m, const char * format,
                             (dims == 1 ? out == 0 : dims == 2 &&
                              le64(shape + 8) == (uint64_t)out);
         if (key_is(key, size, name) && le32(tail) == type && shaped) {
-            found = m->data + le64(tail + 4);
+            found = le64(tail + 4);
         }
         p = tail + 12;
     }
-    const size_t count = (size_t)in * (size_t)(out > 0 ? out : 1);
-    const size_t bytes = type == F32 ? count * 4 :
-                         count / BLOCK * BLOCK_BYTES;
-    const size_t at = found != NULL ? (size_t)(found - m->file) : 0;
-    const bool inside = found != NULL && at <= m->size &&
-                        bytes <= m->size - at;
+    const uint64_t start = (uint64_t)(m->data - m->file);
+    const uint64_t count = (uint64_t)in * (uint64_t)(out > 0 ? out : 1);
+    const uint64_t bytes = type == F32 ? count * 4 :
+                           count / BLOCK * BLOCK_BYTES;
+    const bool inside = found <= m->size && start <= m->size - found &&
+                        bytes <= m->size - start - found;
     if (!inside) {
         say("bonsai: tensor %s missing or misshaped", name);
     }
     m->faults += inside ? 0 : 1;
-    return inside ? found : NULL;
+    return inside ? m->data + found : NULL;
 }
 
 static const float * floats_at(struct llm * m, const char * format,
@@ -605,6 +671,10 @@ static void work_open(struct llm * m) {
     if (m->block != NULL) {
         work_carve(m, m->block);
     }
+#ifdef BLAS
+    m->slab = malloc((size_t)SLAB * (size_t)widest * sizeof(float));
+    m->faults += m->slab != NULL ? 0 : 1;
+#endif
     m->faults += m->block != NULL && m->lut != NULL && m->picks != NULL &&
                  m->ids != NULL && m->logits != NULL ? 0 : 1;
 }
@@ -653,7 +723,8 @@ static bool model_map(struct llm * m, const char * path) {
     }
     m->file = map != MAP_FAILED ? map : NULL;
     m->size = m->file != NULL ? (size_t)info.st_size : 0;
-    return m->file != NULL && memcmp(m->file, "GGUF", 4) == 0;
+    return m->file != NULL && memcmp(m->file, "GGUF", 4) == 0 &&
+           gguf_valid(m);
 }
 
 static int32_t threads_default(void) {
@@ -709,10 +780,10 @@ static void * worker(void * argument) {
 }
 
 static void parallel(struct llm * m, task run, const void * job,
-                     int32_t items) {
+                     int32_t items, int64_t work) {
     struct pool * p = &m->pool;
     const int32_t chunk = items / (p->count * 4);
-    if (p->count <= 1 || items < 2) {
+    if (p->count <= 1 || items < 2 || work < SMALL) {
         run(m, job, 0, items);
     } else {
         p->run = run;
@@ -797,6 +868,7 @@ void llm_close(struct llm * m) {
         free(m->token_type);
         free(m->signs);
         free(m->lut);
+        free(m->slab);
         free(m->block);
         free(m->picks);
         free(m->ids);
@@ -929,7 +1001,8 @@ static void lut_rows(struct llm * m, const void * job, int32_t begin,
 static void lut(struct llm * m, const float * x, int32_t rows,
                 int32_t width) {
     if (rows == 1) {
-        parallel(m, lut_rows, x, width / BLOCK * PACKED);
+        parallel(m, lut_rows, x, width / BLOCK * PACKED,
+                 (int64_t)width / BLOCK * PACKED * VALUES * 5);
     }
 }
 
@@ -1040,15 +1113,47 @@ static void product_tiles(struct llm * m, const void * job, int32_t begin,
     }
 }
 
+struct slab_rows {
+    const struct product * p;
+    int32_t first;
+};
+
+static void slab_dequant(struct llm * m, const void * job, int32_t begin,
+                         int32_t end) {
+    const struct slab_rows * s = job;
+    const size_t bytes = (size_t)(s->p->width / BLOCK) * BLOCK_BYTES;
+    for (int32_t r = begin; r < end; r++) {
+        dequant(m, m->slab + (size_t)r * s->p->width,
+                s->p->w + (size_t)(s->first + r) * bytes, s->p->width);
+    }
+}
+
+static void product_slabs(struct llm * m, const struct product * p) {
+    for (int32_t first = 0; first < p->outs; first += SLAB) {
+        const int32_t count = p->outs - first < SLAB ? p->outs - first :
+                              SLAB;
+        const struct slab_rows s = { .p = p, .first = first };
+        parallel(m, slab_dequant, &s, count, (int64_t)count * p->width * 4);
+#ifdef BLAS
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, p->rows, count,
+                    p->width, 1.0f, p->x, p->width, m->slab, p->width,
+                    0.0f, p->out + first, p->outs);
+#endif
+    }
+}
+
 static void matmul(struct llm * m, float * out, const uint8_t * w,
                    const float * x, int32_t rows, int32_t outs,
                    int32_t width) {
     const struct product p = { .out = out, .w = w, .x = x, .rows = rows,
                                .outs = outs, .width = width };
+    const int64_t work = (int64_t)rows * outs * width;
     if (rows == 1) {
-        parallel(m, product_rows, &p, outs);
+        parallel(m, product_rows, &p, outs, work);
+    } else if (m->slab != NULL) {
+        product_slabs(m, &p);
     } else {
-        parallel(m, product_tiles, &p, (outs + TILE - 1) / TILE);
+        parallel(m, product_tiles, &p, (outs + TILE - 1) / TILE, work);
     }
 }
 
@@ -1072,17 +1177,41 @@ static void project(struct llm * m, float * out, const uint8_t * w,
     matmul(m, out, w, x, rows, outs, width);
 }
 
+struct gating {
+    float * out;
+    const float * a;
+    const float * b;
+};
+
+static void gated_rows(struct llm * m, const void * job, int32_t begin,
+                       int32_t end) {
+    const struct gating * g = job;
+    (void)m;
+    for (int32_t i = begin; i < end; i++) {
+        g->out[i] = g->a[i] * silu(g->b[i]);
+    }
+}
+
+static void gated(struct llm * m, float * out, const float * a,
+                  const float * b, int32_t n) {
+    const struct gating g = { .out = out, .a = a, .b = b };
+    parallel(m, gated_rows, &g, n, (int64_t)n * 16);
+}
+
 static float conv_input(const struct llm * m, const struct layer * y,
                         int32_t t, int32_t ch) {
     return t >= 0 ? m->work.mixed[(size_t)t * m->conv + ch] :
            y->conv[(size_t)(t + m->kernel - 1) * m->conv + ch];
 }
 
-static void convolve(const struct llm * m, struct layer * y,
-                     int32_t rows) {
+static void conv_channels(struct llm * m, const void * job, int32_t begin,
+                          int32_t end) {
+    const struct layer_rows * j = job;
+    struct layer * y = j->y;
+    const int32_t rows = j->rows;
     const int32_t c = m->conv;
     const int32_t k = m->kernel;
-    for (int32_t ch = 0; ch < c; ch++) {
+    for (int32_t ch = begin; ch < end; ch++) {
         const float * w = y->conv_w + ch * k;
         for (int32_t r = 0; r < rows; r++) {
             float sum = 0.0f;
@@ -1096,6 +1225,12 @@ static void convolve(const struct llm * m, struct layer * y,
                 conv_input(m, y, rows - (k - 1) + j, ch);
         }
     }
+}
+
+static void convolve(struct llm * m, struct layer * y, int32_t rows) {
+    const struct layer_rows job = { .y = y, .rows = rows };
+    parallel(m, conv_channels, &job, m->conv,
+             (int64_t)rows * m->conv * (m->kernel + 16));
 }
 
 static void delta(const struct llm * m, const struct layer * y, int32_t h,
@@ -1171,11 +1306,10 @@ static void gdn(struct llm * m, struct layer * y, int32_t rows) {
     for (int32_t r = 0; r < rows; r++) {
         unit(w->conv_out + (size_t)r * m->conv, 2 * m->scans, n, m->eps);
     }
-    parallel(m, scan_heads, &job, m->vheads);
+    parallel(m, scan_heads, &job, m->vheads,
+             (int64_t)rows * m->vheads * n * n * 4);
     norm(w->o, w->o, y->scan_norm, rows * m->vheads, n, m->eps);
-    for (int32_t i = 0; i < rows * m->value; i++) {
-        w->o[i] *= silu(w->z[i]);
-    }
+    gated(m, w->o, w->o, w->z, rows * m->value);
     for (int32_t r = 0; r < rows && m->grouped != 0; r++) {
         group(m, w->z + (size_t)r * m->value, w->o + (size_t)r * m->value);
     }
@@ -1272,7 +1406,8 @@ static void attention(struct llm * m, struct layer * y, int32_t rows) {
         keys[i] = (_Float16)w->ks[i];
         values[i] = (_Float16)w->vs[i];
     }
-    parallel(m, attend_heads, &job, m->heads);
+    parallel(m, attend_heads, &job, m->heads,
+             (int64_t)rows * m->heads * (m->position + rows) * m->head * 2);
     project(m, w->contrib, y->out, w->mix, rows, m->dim, m->wide);
 }
 
@@ -1280,9 +1415,7 @@ static void mlp(struct llm * m, const struct layer * y, int32_t rows) {
     struct work * w = &m->work;
     matmul(m, w->gate, y->gate, w->rotated, rows, m->ffn, m->dim);
     matmul(m, w->up, y->up, w->rotated, rows, m->ffn, m->dim);
-    for (int32_t i = 0; i < rows * m->ffn; i++) {
-        w->gate[i] = silu(w->gate[i]) * w->up[i];
-    }
+    gated(m, w->gate, w->up, w->gate, rows * m->ffn);
     project(m, w->contrib, y->down, w->gate, rows, m->dim, m->ffn);
 }
 

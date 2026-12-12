@@ -1,6 +1,11 @@
 CC     = clang
 CFLAGS = -std=c11 -O3 -march=native -ffp-contract=fast -Wall -Wextra \
-         -D_GNU_SOURCE
+         -Wpedantic -D_GNU_SOURCE
+LIBS   = -lm -lpthread
+ifeq ($(shell uname),Darwin)
+CFLAGS += -DBLAS
+LIBS   += -framework Accelerate
+endif
 REPO   = prism-ml/Ternary-Bonsai-2-2B-gguf
 MODEL  = Ternary-Bonsai-2-2B-PTQ1_0.gguf
 HOME_HF = $(HOME)/huggingface.co/$(REPO)
@@ -12,7 +17,7 @@ DEPTHS = 0,512,1024,2048,4096
 ICONS  = tmp/Assets.xcassets/AppIcon.appiconset
 
 bonsai: bonsai.c bonsai.h
-	$(CC) $(CFLAGS) -DBONSAI_FLAGS='"$(CFLAGS)"' -o $@ bonsai.c -lm -lpthread
+	$(CC) $(CFLAGS) -DBONSAI_FLAGS='"$(CFLAGS)"' -o $@ bonsai.c $(LIBS)
 
 $(MODEL):
 	curl -fL --retry 5 -C - -o $@ \
@@ -24,11 +29,29 @@ bonsai-app: bonsai.swift bonsai.c bonsai.h
 	mkdir -p tmp
 	$(CC) $(CFLAGS) -DNO_MAIN -c -o tmp/bonsai.o bonsai.c
 	swiftc -O -swift-version 5 -parse-as-library -import-objc-header \
-	    bonsai.h bonsai.swift tmp/bonsai.o -o $@
+	    bonsai.h bonsai.swift tmp/bonsai.o -o $@ -framework Accelerate
 
 run: bonsai $(MODEL)
 	(sleep 1 && open http://127.0.0.1:8080) &
 	./bonsai $(MODEL)
+
+CHAT = curl -s --retry 30 --retry-connrefused --retry-delay 1 \
+       http://127.0.0.1:8099/v1/chat/completions -d
+ASK  = {"role":"user","content":"What is the capital of France?"}
+SAID = {"role":"assistant","content":"The capital of France is **Paris**."}
+MORE = {"role":"user","content":"And of Germany?"}
+SUM  = {"messages":[{"role":"user","content":"2+2="}],"temperature":0}
+CITY = Paris
+
+check: bonsai $(MODEL)
+	mkdir -p tmp
+	./bonsai $(MODEL) --port 8099 > tmp/check.log 2>&1 & pid=$$!; \
+	$(CHAT) '$(SUM)' | grep -q '\*\*4\*\*' && \
+	$(CHAT) '{"messages":[$(ASK)],"temperature":0}' | grep -q $(CITY) && \
+	$(CHAT) '{"messages":[$(ASK),$(SAID),$(MORE)],"temperature":0}' | \
+	    grep -q Berlin; status=$$?; kill $$pid; \
+	echo "check: $$( [ $$status = 0 ] && echo pass || echo FAIL )"; \
+	exit $$status
 
 mac: bonsai-app $(MODEL)
 	./bonsai-app
@@ -56,4 +79,4 @@ ios-ladder: ios
 clean:
 	rm -rf bonsai bonsai-app Bonsai.xcodeproj tmp/ios tmp/bonsai.o
 
-.PHONY: run mac ios ios-ladder clean
+.PHONY: run check mac ios ios-ladder clean
