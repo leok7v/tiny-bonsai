@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bonsai</title>
+<style>
+  html, body { height: 100%; margin: 0; }
+  body { font: 15px -apple-system, system-ui, sans-serif; display: flex;
+         flex-direction: column; color: CanvasText; background: Canvas;
+         color-scheme: light dark; }
+  #log { flex: 1; overflow-y: auto; padding: 16px; display: flex;
+         flex-direction: column; gap: 8px; }
+  #log div { white-space: pre-wrap; padding: 8px; border-radius: 6px; }
+  .user { background: rgba(0, 122, 255, 0.12); }
+  .assistant { background: rgba(142, 142, 147, 0.12); }
+  .error { background: rgba(255, 59, 48, 0.15); }
+  form { display: flex; gap: 8px; padding: 8px; align-items: flex-end; }
+  textarea { flex: 1; font: inherit; resize: none; padding: 6px 8px;
+             border-radius: 6px; border: 1px solid rgba(142, 142, 147, 0.4);
+             background: transparent; color: inherit; }
+  button { font: inherit; padding: 5px 12px; border-radius: 6px; }
+  #status { font-size: 12px; opacity: 0.6; padding: 0 12px 4px;
+            font-variant-numeric: tabular-nums; white-space: nowrap; }
+</style>
+</head>
+<body>
+<div id="log"></div>
+<form id="form">
+  <textarea id="input" rows="1" placeholder="Message" autofocus></textarea>
+  <button id="send">Send</button>
+  <button type="button" id="restart">New</button>
+</form>
+<div id="status">💬 0</div>
+<script>
+const messages = [];
+const log = document.getElementById("log");
+const input = document.getElementById("input");
+const form = document.getElementById("form");
+const status = document.getElementById("status");
+const sendButton = document.getElementById("send");
+
+function show(role, text) {
+  const entry = document.createElement("div");
+  entry.className = role;
+  entry.textContent = text;
+  log.appendChild(entry);
+  log.scrollTop = log.scrollHeight;
+  return entry;
+}
+
+function line(count, start, first, now) {
+  const rate = count > 1 ? (count - 1) / ((now - first) / 1000) : 0;
+  const wait = first > 0 ? ((first - start) / 1000).toFixed(1) : "-";
+  return `💬 ${count}  t/s: ${rate.toFixed(1)}  ⏱ ${wait} s`;
+}
+
+function deltas(lines) {
+  const events = lines.filter((text) => text.startsWith("data: {"));
+  return events.map((text) => JSON.parse(text.slice(6)).choices[0].delta
+                                .content ?? "").filter((text) => text);
+}
+
+async function stream(response, entry, start) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let pending = "";
+  let content = "";
+  let count = 0;
+  let first = 0;
+  let chunk = await reader.read();
+  while (!chunk.done) {
+    const lines = (pending + decoder.decode(chunk.value, { stream: true }))
+                    .split("\n");
+    pending = lines.pop();
+    const pieces = deltas(lines);
+    first = first === 0 && pieces.length > 0 ? performance.now() : first;
+    count += pieces.length;
+    content += pieces.join("");
+    entry.textContent = content;
+    log.scrollTop = log.scrollHeight;
+    status.textContent = line(count, start, first, performance.now());
+    chunk = await reader.read();
+  }
+  return content;
+}
+
+async function send(text) {
+  messages.push({ role: "user", content: text });
+  show("user", text);
+  const entry = show("assistant", "");
+  const start = performance.now();
+  sendButton.disabled = true;
+  const response = await fetch("/v1/chat/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ messages, stream: true })
+  });
+  const content = response.ok ? await stream(response, entry, start) : "";
+  if (response.ok) {
+    messages.push({ role: "assistant", content });
+  } else {
+    messages.pop();
+    entry.className = "error";
+    entry.textContent = await response.text();
+  }
+  sendButton.disabled = false;
+}
+
+form.onsubmit = (event) => {
+  event.preventDefault();
+  const text = input.value.trim();
+  input.value = "";
+  if (text !== "" && !sendButton.disabled) {
+    send(text);
+  }
+};
+
+input.onkeydown = (event) => {
+  if (event.key === "Enter" && !event.shiftKey) {
+    event.preventDefault();
+    form.requestSubmit();
+  }
+};
+
+document.getElementById("restart").onclick = () => {
+  messages.length = 0;
+  log.textContent = "";
+  status.textContent = "💬 0";
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,5 @@
+*.gguf
+/bonsai
+/bonsai-app
+Bonsai.xcodeproj/
+tmp/
