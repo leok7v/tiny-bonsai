@@ -36,5 +36,6 @@ targets:
         CURRENT_PROJECT_VERSION: "1"
         GCC_C_LANGUAGE_STANDARD: c11
         GCC_OPTIMIZATION_LEVEL: "3"
-        OTHER_CFLAGS: -ffp-contract=fast -DNO_MAIN -DBLAS
+        FLAGS: -DBLAS
+        OTHER_CFLAGS: -ffp-contract=fast -DNO_MAIN $(FLAGS)
         OTHER_LDFLAGS: -framework Accelerate

@@ -151,9 +151,10 @@ final class Chat {
             diag.say("cannot open \(modelPath())")
         }
         status = engine == nil ? "cannot open \(modelPath())" : line()
-        if let index = CommandLine.arguments.firstIndex(of: "--ladder") {
-            let rest = CommandLine.arguments.dropFirst(index + 1)
-            ladder(rest.first ?? "0,512,1024,2048,4096")
+        if let index = CommandLine.arguments.firstIndex(of: "--bench") {
+            let rest = Array(CommandLine.arguments.dropFirst(index + 1))
+            bench(Double(rest.first ?? "") ?? 0,
+                  rest.count > 1 ? rest[1] : "0", now() - start)
         }
     }
 
@@ -163,7 +164,7 @@ final class Chat {
                       pp, tg) + thermal()
     }
 
-    func ladder(_ depths: String) {
+    func bench(_ idle: Double, _ depths: String, _ open: Double) {
         let pipe = Pipe()
         let console = dup(STDOUT_FILENO)
         dup2(pipe.fileHandleForWriting.fileDescriptor, STDOUT_FILENO)
@@ -179,9 +180,18 @@ final class Chat {
         busy = true
         if let engine {
             Thread.detachNewThread {
-                let status = llm_ladder(engine, depths, 1, 600)
-                print(status == 0 ? "done" : "failed")
+                let activity = ProcessInfo.processInfo.beginActivity(
+                    options: [.userInitiated, .latencyCritical],
+                    reason: "bench")
+                Thread.sleep(forTimeInterval: idle)
+                print(String(format: "bench open %.2f s, footprint %d MiB",
+                             open, Int(footprint() * 1024)))
+                let status = llm_ladder(engine, depths, 5, 600)
+                print(String(format: "bench done, footprint %d MiB, " +
+                             "thermal %d", Int(footprint() * 1024),
+                             ProcessInfo.processInfo.thermalState.rawValue))
                 fflush(stdout)
+                ProcessInfo.processInfo.endActivity(activity)
                 exit(status)
             }
         }

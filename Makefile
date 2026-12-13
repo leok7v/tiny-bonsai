@@ -1,20 +1,22 @@
 CC     = clang
 CFLAGS = -std=c11 -O3 -march=native -ffp-contract=fast -Wall -Wextra \
-         -Wpedantic -D_GNU_SOURCE
+         -Wpedantic -D_GNU_SOURCE $(FLAGS)
 LIBS   = -lm -lpthread
 ifeq ($(shell uname),Darwin)
-CFLAGS += -DBLAS
-LIBS   += -framework Accelerate
+FLAGS ?= -DBLAS
+LIBS  += -framework Accelerate
 endif
 REPO   = prism-ml/Ternary-Bonsai-2-2B-gguf
 MODEL  = Ternary-Bonsai-2-2B-PTQ1_0.gguf
 HOME_HF = $(HOME)/huggingface.co/$(REPO)
 BUNDLE = io.github.leok7v.bonsai
 APP    = tmp/ios/Build/Products/Release-iphoneos/Bonsai.app
-DEVICE = $(shell xcrun devicectl list devices | grep 'available (paired)' | \
+DEVICE ?= $(shell xcrun devicectl list devices | \
+           grep -E 'connected|available \(paired\)' | \
            grep -oE '[0-9A-F]{8}-[0-9A-F]{16}' | head -1)
-DEPTHS = 0,512,1024,2048,4096
 ICONS  = tmp/Assets.xcassets/AppIcon.appiconset
+IDLE   = 90
+DEPTHS = 0
 
 bonsai: bonsai.c bonsai.h
 	$(CC) $(CFLAGS) -DBONSAI_FLAGS='"$(CFLAGS)"' -o $@ bonsai.c $(LIBS)
@@ -29,7 +31,7 @@ bonsai-app: bonsai.swift bonsai.c bonsai.h
 	mkdir -p tmp
 	$(CC) $(CFLAGS) -DNO_MAIN -c -o tmp/bonsai.o bonsai.c
 	swiftc -O -swift-version 5 -parse-as-library -import-objc-header \
-	    bonsai.h bonsai.swift tmp/bonsai.o -o $@ -framework Accelerate
+	    bonsai.h bonsai.swift tmp/bonsai.o -o $@ $(LIBS)
 
 run: bonsai $(MODEL)
 	(sleep 1 && open http://127.0.0.1:8080) &
@@ -56,7 +58,7 @@ check: bonsai $(MODEL)
 mac: bonsai-app $(MODEL)
 	./bonsai-app
 
-ios: bonsai.c bonsai.h bonsai.swift project.yml icon.png $(MODEL)
+install: bonsai.c bonsai.h bonsai.swift project.yml icon.png $(MODEL)
 	mkdir -p $(ICONS)
 	cp icon.png $(ICONS)
 	printf '%s' '{"images":[{"filename":"icon.png","idiom":"universal",' \
@@ -67,16 +69,19 @@ ios: bonsai.c bonsai.h bonsai.swift project.yml icon.png $(MODEL)
 	xcodegen generate --quiet
 	xcodebuild -project Bonsai.xcodeproj -scheme Bonsai \
 	    -configuration Release -destination generic/platform=iOS \
-	    -derivedDataPath tmp/ios -allowProvisioningUpdates -quiet build
+	    -derivedDataPath tmp/ios -allowProvisioningUpdates -quiet \
+	    FLAGS='$(FLAGS)' build
 	xcrun devicectl device install app --device $(DEVICE) $(APP)
+
+ios: install
 	xcrun devicectl device process launch --device $(DEVICE) \
 	    --terminate-existing $(BUNDLE)
 
-ios-ladder: ios
+bench: install
 	xcrun devicectl device process launch --device $(DEVICE) --console \
-	    --terminate-existing $(BUNDLE) --ladder $(DEPTHS)
+	    --terminate-existing $(BUNDLE) --bench $(IDLE) $(DEPTHS)
 
 clean:
 	rm -rf bonsai bonsai-app Bonsai.xcodeproj tmp/ios tmp/bonsai.o
 
-.PHONY: run check mac ios ios-ladder clean
+.PHONY: run check mac install ios bench clean
