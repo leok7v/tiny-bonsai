@@ -60,7 +60,18 @@ iPad mini, 6th generation (A15):
 | plain | 33.0, 32.3 | 6.7, 6.6 | 83 MiB |
 | `-DBLAS`, the default | 94.4, 93.5 | 7.3, 7.4 | 96 MiB |
 
-Release build, 4 threads. Each cell is the median of 5 ladder rounds
+MacBook Pro, M5 Max, the macOS app, 13 threads, a quick run with no
+idle and other work on the GPU:
+
+| build | pp512 | tg128 | memory |
+|---|---|---|---|
+| plain | 237, 189 | 46.3, 35.2 | 120 MiB |
+| `-DBLAS`, the default | 233, 263 | 46.9, 55.1 | 136 MiB |
+
+On the M5 Max the 13 threads of NEON keep up with Accelerate, so the
+build makes no clear difference there.
+
+Release build, 4 threads on the phones. Each cell is the median of 5 ladder rounds
 after one discarded round, for 2 rounds of the 2 builds in turn. The
 devices idled 90 s before each build. The A13 got hot, thermal state
 2, so its decode moves with heat more than with the build.
