@@ -71,8 +71,9 @@ idle and other work on the GPU:
 On the M5 Max the 13 threads of NEON keep up with Accelerate, so the
 build makes no clear difference there.
 
-Release build, 4 threads on the phones. Each cell is the median of 5 ladder rounds
-after one discarded round, for 2 rounds of the 2 builds in turn. The
+Release build, 4 threads on the phones. Each cell is the median of 5
+ladder rounds after one discarded round, for 2 rounds of the 2 builds
+in turn. The
 devices idled 90 s before each build. The A13 got hot, thermal state
 2, so its decode moves with heat more than with the build.
 `make bench DEVICE=<udid> FLAGS="..."` runs it on a connected device,
