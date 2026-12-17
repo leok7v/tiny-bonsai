@@ -27,6 +27,13 @@ $(MODEL):
 	mkdir -p $(HOME_HF)
 	ln -f $@ $(HOME_HF)/$@
 
+tests: tests.c bonsai.c bonsai.h
+	$(CC) $(CFLAGS) -o $@ tests.c $(LIBS)
+
+test: tests $(MODEL)
+	mkdir -p tmp
+	./tests $(MODEL)
+
 bonsai-app: bonsai.swift bonsai.c bonsai.h
 	mkdir -p tmp
 	$(CC) $(CFLAGS) -DNO_MAIN -c -o tmp/bonsai.o bonsai.c
@@ -82,6 +89,6 @@ bench: install
 	    --terminate-existing $(BUNDLE) --bench $(IDLE) $(DEPTHS)
 
 clean:
-	rm -rf bonsai bonsai-app Bonsai.xcodeproj tmp/ios tmp/bonsai.o
+	rm -rf bonsai bonsai-app tests Bonsai.xcodeproj tmp/ios tmp/bonsai.o
 
-.PHONY: run check mac install ios bench clean
+.PHONY: run test check mac install ios bench clean

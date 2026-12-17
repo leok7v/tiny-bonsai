@@ -1756,7 +1756,7 @@ static int pick_order(const void * a, const void * b) {
 }
 
 static int32_t nucleus(struct llm * m, const float * logits, float peak,
-                       float temperature, float top_p) {
+                       float temperature, float top_p, int32_t top_k) {
     int32_t count = 0;
     int32_t kept = 0;
     int32_t i = 0;
@@ -1766,10 +1766,13 @@ static int32_t nucleus(struct llm * m, const float * logits, float peak,
         const float p = expf((logits[id] - peak) / temperature);
         if (p > 1e-6f) {
             m->picks[count++] = (struct pick){ .p = p, .id = id };
-            total += p;
         }
     }
     qsort(m->picks, (size_t)count, sizeof(struct pick), pick_order);
+    count = top_k > 0 && top_k < count ? top_k : count;
+    for (int32_t k = 0; k < count; k++) {
+        total += m->picks[k].p;
+    }
     const float cut = (top_p > 0.0f && top_p < 1.0f ? top_p : 1.0f) * total;
     while (kept < count && sum < cut) {
         sum += m->picks[kept++].p;
@@ -1783,13 +1786,14 @@ static int32_t nucleus(struct llm * m, const float * logits, float peak,
 }
 
 int32_t llm_sample(struct llm * m, const float * logits, float temperature,
-                   float top_p) {
+                   float top_p, int32_t top_k) {
     int32_t best = 0;
     for (int32_t id = 1; id < m->vocab; id++) {
         best = logits[id] > logits[best] ? id : best;
     }
     return temperature > 0.0f ?
-           nucleus(m, logits, logits[best], temperature, top_p) : best;
+           nucleus(m, logits, logits[best], temperature, top_p, top_k) :
+           best;
 }
 
 static double now(void) {
@@ -1814,10 +1818,10 @@ static double rung_round(struct llm * m, const int32_t * deep, int32_t depth,
     const double t1 = now();
     const bool read = laid && llm_feed(m, prompt, READ, logits);
     const double t2 = now();
-    int32_t token = llm_sample(m, logits, 0.0f, 0.0f);
+    int32_t token = llm_sample(m, logits, 0.0f, 0.0f, 0);
     int32_t written = 0;
     while (read && written < WRITE && llm_feed(m, &token, 1, logits)) {
-        token = llm_sample(m, logits, 0.0f, 0.0f);
+        token = llm_sample(m, logits, 0.0f, 0.0f, 0);
         written++;
     }
     const double t3 = now();
@@ -1914,7 +1918,8 @@ static size_t utf8_whole(const char * p, size_t length) {
 }
 
 static void chat_render(struct bytes * out, const char * const * roles,
-                        const char * const * contents, int32_t count) {
+                        const char * const * contents, int32_t count,
+                        bool think) {
     for (int32_t i = 0; i < count; i++) {
         bytes_add(out, "<|im_start|>");
         bytes_add(out, roles[i]);
@@ -1926,7 +1931,7 @@ static void chat_render(struct bytes * out, const char * const * roles,
         bytes_add(out, "<|im_end|>\n");
     }
     bytes_add(out, "<|im_start|>assistant\n");
-    bytes_add(out, thinkless);
+    bytes_add(out, think ? "<think>\n" : thinkless);
 }
 
 static bool chat_feed(struct llm * m, const struct bytes * prompt) {
@@ -1956,29 +1961,108 @@ static void chat_close(struct llm * m, const struct bytes * text) {
     }
 }
 
-static int32_t chat_reply(struct llm * m, const struct llm_reply * r) {
-    struct bytes text = { 0 };
+static const char * const out_of_time =
+    "\n\nOkay, I am out of time to think. Let me give the final answer "
+    "based on what I have worked out so far.\n</think>\n\n";
+
+struct turn {
+    struct bytes text;
+    size_t sent;
+    int32_t * counts;
+    int32_t thought;
+    bool thinking;
+};
+
+static void penalize(struct llm * m, const struct llm_reply * r,
+                     const int32_t * counts) {
+    const float repeat = r->repetition_penalty > 0.0f ?
+                         r->repetition_penalty : 1.0f;
+    const bool any = counts != NULL && (r->presence_penalty != 0.0f ||
+                     r->frequency_penalty != 0.0f || repeat != 1.0f);
+    for (int32_t id = 0; any && id < m->vocab; id++) {
+        if (counts[id] > 0) {
+            const float logit = m->logits[id];
+            m->logits[id] = (logit > 0.0f ? logit / repeat : logit * repeat) -
+                            r->presence_penalty -
+                            r->frequency_penalty * (float)counts[id];
+        }
+    }
+}
+
+static bool turn_send(const struct llm_reply * r, struct turn * t) {
+    const size_t whole = utf8_whole(t->text.data, t->text.length);
+    const bool alive = whole == t->sent ||
+                       r->sink(r->context, t->text.data + t->sent,
+                               (int32_t)(whole - t->sent));
+    t->sent = whole;
+    return alive;
+}
+
+static bool think_close(struct llm * m, const struct llm_reply * r,
+                        struct turn * t, const char * close) {
+    const int32_t count = llm_encode(m, close, m->ids, m->capacity);
+    const bool fed = count <= m->capacity &&
+                     llm_feed(m, m->ids, count, m->logits);
+    t->thinking = false;
+    if (fed) {
+        bytes_add(&t->text, close);
+    }
+    return fed && turn_send(r, t);
+}
+
+static bool think_spent(const struct llm_reply * r, const struct turn * t) {
+    const bool line = t->text.length > 0 &&
+                      t->text.data[t->text.length - 1] == '\n';
+    const bool soft = r->think_soft > 0 && t->thought >= r->think_soft &&
+                      line;
+    const bool hard = r->think_hard > 0 && t->thought >= r->think_hard;
+    return t->thinking && (soft || hard);
+}
+
+static bool turn_take(struct llm * m, const struct llm_reply * r,
+                      struct turn * t, int32_t token) {
     char piece[PIECE];
-    size_t sent = 0;
+    const int32_t size = llm_text(m, token, piece, PIECE);
+    bytes_push(&t->text, piece, (size_t)size);
+    if (t->counts != NULL) {
+        t->counts[token]++;
+    }
+    t->thinking = t->thinking && strcmp(piece, "</think>") != 0;
+    t->thought += t->thinking ? 1 : 0;
+    return turn_send(r, t) &&
+           (!think_spent(r, t) || think_close(m, r, t, out_of_time));
+}
+
+static int32_t turn_next(struct llm * m, const struct llm_reply * r,
+                         struct turn * t) {
+    penalize(m, r, t->counts);
+    const int32_t token = llm_sample(m, m->logits, r->temperature, r->top_p,
+                                     r->top_k);
+    const bool cut = t->thinking && llm_end(m, token) &&
+                     think_close(m, r, t, "</think>\n\n");
+    return cut ? turn_next(m, r, t) : token;
+}
+
+static int32_t chat_reply(struct llm * m, const struct llm_reply * r) {
+    struct turn t = { .counts = calloc((size_t)m->vocab, sizeof(int32_t)),
+                      .thinking = r->think };
     int32_t count = 0;
-    int32_t token = llm_sample(m, m->logits, r->temperature, r->top_p);
     bool alive = true;
-    bytes_add(&text, "");
+    bytes_add(&t.text, "");
+    int32_t token = turn_next(m, r, &t);
     while (alive && count < r->limit && !llm_end(m, token) &&
            llm_feed(m, &token, 1, m->logits)) {
-        bytes_push(&text, piece, (size_t)llm_text(m, token, piece, PIECE));
-        const size_t whole = utf8_whole(text.data, text.length);
-        alive = whole == sent ||
-                r->sink(r->context, text.data + sent, (int32_t)(whole - sent));
-        sent = whole;
-        token = llm_sample(m, m->logits, r->temperature, r->top_p);
+        alive = turn_take(m, r, &t, token);
+        token = turn_next(m, r, &t);
         count++;
     }
-    if (alive && text.length > sent) {
-        r->sink(r->context, text.data + sent, (int32_t)(text.length - sent));
+    if (alive && t.text.length > t.sent) {
+        r->sink(r->context, t.text.data + t.sent,
+                (int32_t)(t.text.length - t.sent));
     }
-    chat_close(m, &text);
-    free(text.data);
+    chat_close(m, &t.text);
+    free(t.counts);
+    free(t.text.data);
     return count;
 }
 
@@ -1986,10 +2070,127 @@ int32_t llm_chat(struct llm * m, const char * const * roles,
                  const char * const * contents, int32_t count,
                  const struct llm_reply * reply) {
     struct bytes prompt = { 0 };
-    chat_render(&prompt, roles, contents, count);
+    chat_render(&prompt, roles, contents, count, reply->think);
     const int32_t made = chat_feed(m, &prompt) ? chat_reply(m, reply) : -1;
     free(prompt.data);
     return made;
+}
+
+struct state_head {
+    char magic[8];
+    uint32_t key;
+    int32_t position;
+    uint64_t model;
+    uint64_t fed;
+};
+
+static void layer_blobs(struct llm * m, int32_t l, int32_t position,
+                        void * blob[2], size_t size[2]) {
+    struct layer * y = &m->layer[l];
+    const bool scan = recurrent(m, l);
+    blob[0] = scan ? (void *)y->conv : (void *)y->keys;
+    blob[1] = scan ? (void *)y->state : (void *)y->values;
+    size[0] = scan ? (size_t)m->conv * (size_t)(m->kernel - 1) *
+                     sizeof(float) :
+                     (size_t)position * (size_t)m->kv * sizeof(_Float16);
+    size[1] = scan ? (size_t)m->vheads * (size_t)m->dstate *
+                     (size_t)m->dstate * sizeof(float) : size[0];
+}
+
+static uint64_t state_bytes(struct llm * m, int32_t position,
+                            uint64_t fed) {
+    uint64_t total = sizeof(struct state_head) + fed;
+    for (int32_t l = 0; l < m->layers; l++) {
+        void * blob[2];
+        size_t size[2];
+        layer_blobs(m, l, position, blob, size);
+        total += size[0] + size[1];
+    }
+    return total;
+}
+
+static bool state_io(struct llm * m, FILE * file, int32_t position,
+                     bool saving) {
+    size_t wanted = 0;
+    size_t moved = 0;
+    for (int32_t l = 0; l < m->layers; l++) {
+        void * blob[2];
+        size_t size[2];
+        layer_blobs(m, l, position, blob, size);
+        for (int32_t k = 0; k < 2; k++) {
+            wanted += size[k];
+            moved += saving ? fwrite(blob[k], 1, size[k], file) :
+                              fread(blob[k], 1, size[k], file);
+        }
+    }
+    return moved == wanted;
+}
+
+static struct state_head state_head_of(const struct llm * m,
+                                       const char * key) {
+    struct state_head h = { .magic = "bonsai1",
+                            .key = hash((const uint8_t *)key,
+                                        (int32_t)strlen(key)),
+                            .position = m->position, .model = m->size,
+                            .fed = m->fed.length };
+    return h;
+}
+
+bool llm_state_save(struct llm * m, const char * path, const char * key) {
+    const struct state_head head = state_head_of(m, key);
+    FILE * file = fopen(path, "wb");
+    const bool written = file != NULL &&
+        fwrite(&head, sizeof head, 1, file) == 1 &&
+        (head.fed == 0 ||
+         fwrite(m->fed.data, 1, head.fed, file) == head.fed) &&
+        state_io(m, file, head.position, true);
+    const bool closed = file != NULL && fclose(file) == 0;
+    if (file != NULL && !(written && closed)) {
+        remove(path);
+    }
+    return written && closed;
+}
+
+static bool state_fits(struct llm * m, const struct state_head * h,
+                       const char * key, FILE * file) {
+    const struct state_head want = state_head_of(m, key);
+    struct stat info = { 0 };
+    return fstat(fileno(file), &info) == 0 &&
+           memcmp(h->magic, want.magic, sizeof h->magic) == 0 &&
+           h->key == want.key && h->model == want.model &&
+           h->position >= 0 && h->position <= m->capacity &&
+           h->fed < (uint64_t)info.st_size &&
+           state_bytes(m, h->position, h->fed) == (uint64_t)info.st_size;
+}
+
+static bool state_read(struct llm * m, FILE * file,
+                       const struct state_head * h) {
+    char * text = malloc((size_t)h->fed + 1);
+    llm_reset(m);
+    const bool read = text != NULL &&
+                      fread(text, 1, (size_t)h->fed, file) == h->fed &&
+                      state_io(m, file, h->position, false);
+    if (read) {
+        bytes_push(&m->fed, text, (size_t)h->fed);
+        m->position = h->position;
+    } else {
+        llm_reset(m);
+    }
+    free(text);
+    return read;
+}
+
+bool llm_state_load(struct llm * m, const char * path, const char * key) {
+    struct state_head head = { 0 };
+    FILE * file = fopen(path, "rb");
+    const bool loaded = file != NULL &&
+                        fread(&head, sizeof head, 1, file) == 1 &&
+                        state_fits(m, &head, key, file) &&
+                        state_read(m, file, &head);
+    if (file != NULL) {
+        fclose(file);
+    }
+    return loaded;
 }
 
 #ifndef NO_MAIN
@@ -2170,6 +2371,11 @@ static float json_number(const char * body, const char * end,
     return numeric ? strtof(value, NULL) : fallback;
 }
 
+static bool json_true(const char * body, const char * end, const char * key) {
+    const char * value = json_member(body, end, key);
+    return value != NULL && *value == 't';
+}
+
 static const char * messages_start(const char * body, const char * end) {
     const char * list = json_member(body, end, "messages");
     const char * at = list != NULL && *list == '[' ? list + 1 : end;
@@ -2266,11 +2472,20 @@ static int32_t messages_read(struct bytes * fields, const char * body,
 static int chat(struct server * s, int fd, const struct request * r) {
     const char * body = r->body.data != NULL ? r->body.data : "";
     const char * end = body + r->body.length;
-    const char * stream = json_member(body, end, "stream");
-    struct client c = { .fd = fd, .stream = stream != NULL && *stream == 't' };
+    struct client c = { .fd = fd,
+                        .stream = json_true(body, end, "stream") };
     const struct llm_reply reply = {
         .temperature = json_number(body, end, "temperature", 0.7f),
         .top_p = json_number(body, end, "top_p", 0.8f),
+        .top_k = (int32_t)json_number(body, end, "top_k", 0.0f),
+        .presence_penalty = json_number(body, end, "presence_penalty", 0.0f),
+        .frequency_penalty =
+            json_number(body, end, "frequency_penalty", 0.0f),
+        .repetition_penalty =
+            json_number(body, end, "repetition_penalty", 1.0f),
+        .think = json_true(body, end, "think"),
+        .think_soft = (int32_t)json_number(body, end, "think_soft", 0.0f),
+        .think_hard = (int32_t)json_number(body, end, "think_hard", 0.0f),
         .limit = (int32_t)json_number(body, end, "max_tokens", REPLY),
         .sink = client_sink, .context = &c
     };

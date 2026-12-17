@@ -18,7 +18,16 @@ conversation: a follow-up feeds only the new turn.
                         # pp512 and tg128 at depth 0, 512, 1K, ...
 
 `make ios` builds the same app for an iPhone with the model inside. Set
-`DEVELOPMENT_TEAM` in `project.yml` to your own team first.
+`DEVELOPMENT_TEAM` in `project.yml` to your own team first. `make test`
+runs `tests.c`.
+
+Beyond `temperature`, `top_p` and `max_tokens`, a request takes `top_k`,
+`presence_penalty`, `frequency_penalty` and `repetition_penalty`. With
+`"think": true` the model thinks first, and the reply holds the thought
+up to `</think>`. `think_soft` closes the thought at the first new line
+after that many tokens, and `think_hard` closes it at that many.
+`llm_state_save` and `llm_state_load` keep a long prefix in a file, so
+a later prompt that starts with it does not read it again.
 
 ## Files
 
@@ -28,6 +37,7 @@ conversation: a follow-up feeds only the new turn.
     bonsai.h      the C API
     bonsai.swift  the app for macOS and iOS
     index.html    the chat page
+    tests.c       the tests; it includes bonsai.c
 
 Build with `-DNO_MAIN` to use `bonsai.c` as a library.
 

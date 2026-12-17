@@ -217,7 +217,9 @@ final class Chat {
             DispatchQueue.main.async { self.stream(text, position) }
         }
         var request = llm_reply(
-            temperature: 0.7, top_p: 0.8, limit: 2048,
+            temperature: 0.7, top_p: 0.8, top_k: 0, presence_penalty: 0,
+            frequency_penalty: 0, repetition_penalty: 1, think: false,
+            think_soft: 0, think_hard: 0, limit: 2048,
             sink: { context, text, length in
                 let sink = Unmanaged<Sink>.fromOpaque(context!)
                     .takeUnretainedValue()
