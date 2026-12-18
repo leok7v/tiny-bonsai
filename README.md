@@ -51,7 +51,8 @@ would take about 5.5 GB.
 
 On an x86 CPU with AVX-512 VNNI, `-march=native` selects a decode dot
 with `vpdpbusd`, the one place with intrinsics. Every other CPU
-runs the plain C loop, which clang turns into `sdot` on ARM.
+runs the plain C loop, which clang turns into `sdot` on ARM. On the
+Cascade Lake Xeon of the table, the plain C loop decodes at about 6.
 
 ## Speed and memory
 
@@ -66,6 +67,7 @@ on top of the mapped 409 MiB model.
 | iPad mini 6, A15 | 4 | 31.8 | 92.6 | 8.8 | 95 MiB |
 | iPhone 12 mini, A14 | 4 | 30.1 | 83.4 | 7.5 | 95 MiB |
 | iPhone SE 2, A13 | 4 | 18.4 | 51.6 | 5.5 | 94 MiB |
+| Xeon, Cascade Lake, Linux | 3 | 32 | | 13.8 | |
 
 `-DBLAS` is the default on Apple. Each cell is the median of 10
 rounds of a Release build. The rounds are 2 runs of 5 after a warm-up
@@ -73,10 +75,6 @@ round, the builds in turn, 90 s idle before each run on the phones.
 tg128 is the `-DBLAS` build. Decode does not go through BLAS.
 `make bench DEVICE=<udid> FLAGS="..."` runs it on a connected device,
 and `./bonsai-app --bench 5` on the Mac.
-
-The Xeon was a Cascade Lake, 4 vCPU at 2.8 GHz, Linux, 3 threads. There
-the `vpdpbusd` decode reads tg128 at about 13.8 tokens a second, and
-pp512 reads about 32. The plain C loop decodes there at about 6.
 
 ## Credits
 
