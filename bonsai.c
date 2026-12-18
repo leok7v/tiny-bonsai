@@ -11,6 +11,11 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__) && \
+    defined(__AVX512BW__)
+#include <immintrin.h>
+#define VNNI 1
+#endif
 #ifdef __APPLE__
 #include <sys/sysctl.h>
 #endif
@@ -1019,6 +1024,47 @@ static void quantize(struct llm * m, const float * x, int32_t rows,
     }
 }
 
+#ifdef VNNI
+
+static __m256i block_dot(const uint8_t * block, const struct quant * q) {
+    const __m256i bytes = _mm256_maskz_loadu_epi8(0x3FFFFFF, block);
+    const __m256i low = _mm256_set1_epi16(0x00FF);
+    const __m256i high = _mm256_set1_epi16((short)0xFF00);
+    const __m256i three = _mm256_set1_epi16(3);
+    __m256i even = _mm256_and_si256(bytes, low);
+    __m256i odd = _mm256_srli_epi16(bytes, 8);
+    __m256i sum = _mm256_setr_epi32(-q->sum, 0, 0, 0, 0, 0, 0, 0);
+    for (int32_t n = 0; n < DIGITS; n++) {
+        even = _mm256_mullo_epi16(even, three);
+        odd = _mm256_mullo_epi16(odd, three);
+        const __m256i digits = _mm256_or_si256(_mm256_srli_epi16(even, 8),
+                                               _mm256_and_si256(odd, high));
+        even = _mm256_and_si256(even, low);
+        odd = _mm256_and_si256(odd, low);
+        sum = _mm256_dpbusd_epi32(sum, digits,
+            _mm256_loadu_si256((const __m256i *)(q->x + n * LANES)));
+    }
+    return sum;
+}
+
+static float row_sum(const struct llm * m, const uint8_t * row,
+                     int32_t segments) {
+    __m256 sum = _mm256_setzero_ps();
+    for (int32_t s = 0; s < segments; s++) {
+        const uint8_t * block = row + s * BLOCK_BYTES;
+        const __m256 scale =
+            _mm256_set1_ps(block_scale(block) * m->quant[s].scale);
+        sum = _mm256_fmadd_ps(
+            _mm256_cvtepi32_ps(block_dot(block, &m->quant[s])), scale, sum);
+    }
+    const __m128 half = _mm_add_ps(_mm256_castps256_ps128(sum),
+                                   _mm256_extractf128_ps(sum, 1));
+    const __m128 pair = _mm_add_ps(half, _mm_movehl_ps(half, half));
+    return _mm_cvtss_f32(_mm_add_ss(pair, _mm_movehdup_ps(pair)));
+}
+
+#else
+
 static int32_t block_dot(const uint8_t * block, const struct quant * q) {
     uint8_t packed[LANES] = { 0 };
     int8_t digits[DIGITS * LANES];
@@ -1036,6 +1082,19 @@ static int32_t block_dot(const uint8_t * block, const struct quant * q) {
     }
     return sum;
 }
+
+static float row_sum(const struct llm * m, const uint8_t * row,
+                     int32_t segments) {
+    float sum = 0.0f;
+    for (int32_t s = 0; s < segments; s++) {
+        const uint8_t * block = row + s * BLOCK_BYTES;
+        sum += (float)block_dot(block, &m->quant[s]) * block_scale(block) *
+               m->quant[s].scale;
+    }
+    return sum;
+}
+
+#endif
 
 struct product {
     float * out;
@@ -1056,14 +1115,8 @@ static void product_rows(struct llm * m, const void * job, int32_t begin,
     const struct product * p = job;
     const int32_t segments = p->width / BLOCK;
     for (int32_t r = begin; r < end; r++) {
-        const uint8_t * row = p->w + (size_t)r * segments * BLOCK_BYTES;
-        float sum = 0.0f;
-        for (int32_t s = 0; s < segments; s++) {
-            const uint8_t * block = row + s * BLOCK_BYTES;
-            sum += (float)block_dot(block, &m->quant[s]) *
-                   block_scale(block) * m->quant[s].scale;
-        }
-        p->out[r] = sum;
+        p->out[r] = row_sum(m, p->w + (size_t)r * segments * BLOCK_BYTES,
+                            segments);
     }
 }
 
