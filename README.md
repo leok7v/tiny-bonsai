@@ -51,41 +51,22 @@ would take about 5.5 GB.
 
 ## Speed and memory
 
-pp512 reads a prompt of 512 tokens and tg128 writes 128 tokens, both
-at depth 0, in tokens a second. Memory is the footprint the system
-counts against the app after the run, on top of the mapped 409 MiB
-model.
+The 2B at depth 0, in tokens a second: pp512 reads a prompt of 512
+tokens, tg128 writes 128 tokens. Memory is the footprint after the run,
+on top of the mapped 409 MiB model.
 
-iPhone SE, 2nd generation (A13):
+| device | threads | pp512 plain | pp512 BLAS | tg128 | memory |
+|---|--:|--:|--:|--:|--:|
+| MacBook Pro, M5 Max | 13 | 298 | 266 | 54.1 | 136 MiB |
+| iPhone 16e, A18 | 4 | 38.5 | 106.5 | 6.8 | 98 MiB |
+| iPad mini 6, A15 | 4 | 34.7 | 96.5 | 7.7 | 96 MiB |
+| iPhone 12 mini, A14 | 4 | 28.9 | 79.3 | 6.2 | 96 MiB |
+| iPhone SE 2, A13 | 4 | 18.4 | 45.1 | 4.5 | 95 MiB |
 
-| build | pp512 | tg128 | memory |
-|---|---|---|---|
-| plain | 18.2, 15.3 | 4.5, 4.2 | 83 MiB |
-| `-DBLAS`, the default | 45.5, 41.2 | 4.4, 3.0 | 95 MiB |
-
-iPad mini, 6th generation (A15):
-
-| build | pp512 | tg128 | memory |
-|---|---|---|---|
-| plain | 33.0, 32.3 | 6.7, 6.6 | 83 MiB |
-| `-DBLAS`, the default | 94.4, 93.5 | 7.3, 7.4 | 96 MiB |
-
-MacBook Pro, M5 Max, the macOS app, 13 threads, a quick run with no
-idle and other work on the GPU:
-
-| build | pp512 | tg128 | memory |
-|---|---|---|---|
-| plain | 237, 189 | 46.3, 35.2 | 120 MiB |
-| `-DBLAS`, the default | 233, 263 | 46.9, 55.1 | 136 MiB |
-
-On the M5 Max the 13 threads of NEON keep up with Accelerate, so the
-build makes no clear difference there.
-
-Release build, 4 threads on the phones. Each cell is the median of 5
-ladder rounds after one discarded round, for 2 rounds of the 2 builds
-in turn. The
-devices idled 90 s before each build. The A13 got hot, thermal state
-2, so its decode moves with heat more than with the build.
+`-DBLAS` is the default on Apple. Each cell is the median of 10
+rounds of a Release build. The rounds are 2 runs of 5 after a warm-up
+round, the builds in turn, 90 s idle before each run on the phones.
+tg128 is the `-DBLAS` build. Decode does not go through BLAS.
 `make bench DEVICE=<udid> FLAGS="..."` runs it on a connected device,
 and `./bonsai-app --bench 5` on the Mac.
 
