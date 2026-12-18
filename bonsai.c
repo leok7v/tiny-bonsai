@@ -187,6 +187,7 @@ struct llm {
     struct table merges;
     struct layer * layer;
     const uint8_t * embed;
+    const uint8_t * unembed;
     const float * output_norm;
     float trit[5][VALUES];
     struct quant * quant;
@@ -499,13 +500,10 @@ static void tensors_skip(struct llm * m) {
     m->data = m->file + ((uint64_t)(m->cursor - m->file) + a - 1) / a * a;
 }
 
-static const uint8_t * tensor(struct llm * m, const char * format,
-                              int32_t layer, uint32_t type, int64_t in,
-                              int64_t out) {
-    char name[NAME];
+static uint64_t tensor_offset(const struct llm * m, const char * name,
+                              uint32_t type, int64_t in, int64_t out) {
     const uint8_t * p = m->infos;
     uint64_t found = UINT64_MAX;
-    snprintf(name, sizeof name, format, layer);
     for (uint64_t i = 0; i < m->tensor_count; i++) {
         const uint64_t size = le64(p);
         const uint8_t * key = p + 8;
@@ -520,6 +518,15 @@ static const uint8_t * tensor(struct llm * m, const char * format,
         }
         p = tail + 12;
     }
+    return found;
+}
+
+static const uint8_t * tensor(struct llm * m, const char * format,
+                              int32_t layer, uint32_t type, int64_t in,
+                              int64_t out) {
+    char name[NAME];
+    snprintf(name, sizeof name, format, layer);
+    const uint64_t found = tensor_offset(m, name, type, in, out);
     const uint64_t start = (uint64_t)(m->data - m->file);
     const uint64_t count = (uint64_t)in * (uint64_t)(out > 0 ? out : 1);
     const uint64_t bytes = type == F32 ? count * 4 :
@@ -717,6 +724,10 @@ static void model_read(struct llm * m, int32_t context) {
     }
     if (m->faults == 0) {
         m->embed = ternary(m, "token_embd.weight", 0, m->dim, m->vocab);
+        m->unembed = tensor_offset(m, "output.weight", PTQ1_0, m->dim,
+                                   m->vocab) != UINT64_MAX ?
+                     ternary(m, "output.weight", 0, m->dim, m->vocab) :
+                     m->embed;
         m->output_norm = floats_at(m, "output_norm.weight", 0, m->dim, 0);
         work_open(m);
     }
@@ -1535,7 +1546,7 @@ static void forward(struct llm * m, const int32_t * ids, int32_t rows,
     m->position += rows;
     if (logits != NULL) {
         normed(m, w->x + (size_t)(rows - 1) * m->dim, m->output_norm, 1);
-        matmul(m, logits, m->embed, w->rotated, 1, m->vocab, m->dim);
+        matmul(m, logits, m->unembed, w->rotated, 1, m->vocab, m->dim);
     }
 }
 

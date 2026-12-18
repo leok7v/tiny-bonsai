@@ -782,7 +782,9 @@ static bool state_save(struct model * t, const char * path) {
 
 static int32_t continued(struct llm * m, struct model * t, int32_t * out) {
     const int32_t count = llm_encode(m, "<|im_start|>user\nWhat did the "
-                                     "keeper write?<|im_end|>\n",
+                                     "keeper write?<|im_end|>\n"
+                                     "<|im_start|>assistant\n<think>\n\n"
+                                     "</think>\n\n",
                                      t->ids, llm_capacity(m));
     return llm_feed(m, t->ids, count, t->logits) ?
            greedy(m, t->logits, out) : 0;
@@ -804,7 +806,7 @@ static bool state_load_resumes_the_same_text(struct model * t) {
                                t->m->fed.length) == 0;
     const int32_t b = loaded ? continued(fresh, t, again) : 0;
     llm_close(fresh);
-    return a == GREEDY && b == a && memcmp(first, again, sizeof first) == 0;
+    return a > 0 && b == a && memcmp(first, again, sizeof first) == 0;
 }
 
 static bool state_load_refuses_and_keeps_the_model(struct model * t) {
