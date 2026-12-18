@@ -29,7 +29,7 @@ enum { BLOCK = 128, BLOCK_BYTES = 28, PACKED = 26, VALUES = 256, F32 = 0,
        PTQ1_0 = 143, STRING = 8, ARRAY = 9, I32 = 5, WORD = 256, NAME = 96,
        WIDTHS = 8, CONTEXT = 65536, SPINS = 100000, READ = 512,
        WRITE = 128, CHUNK = 128, TILE = 4, PIECE = 256, SMALL = 65536,
-       SLAB = 512 };
+       SLAB = 512, DIGITS = 5, LANES = 32 };
 
 static const int32_t scalar_bytes[13] = { 1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8,
                                           8, 8 };
@@ -61,6 +61,12 @@ struct bytes {
     char * data;
     size_t length;
     size_t capacity;
+};
+
+struct quant {
+    int8_t x[DIGITS * LANES];
+    float scale;
+    int32_t sum;
 };
 
 struct layer {
@@ -178,7 +184,7 @@ struct llm {
     const uint8_t * embed;
     const float * output_norm;
     float trit[5][VALUES];
-    float * lut;
+    struct quant * quant;
     float * slab;
     float * block;
     struct pick * picks;
@@ -664,7 +670,7 @@ static void work_open(struct llm * m) {
                          (size_t)(2 * m->vheads * m->dstate) +
                          (size_t)m->heads * (size_t)m->capacity;
     m->block = malloc(total * sizeof(float));
-    m->lut = malloc((size_t)widest / BLOCK * PACKED * VALUES * sizeof(float));
+    m->quant = malloc((size_t)widest / BLOCK * sizeof(struct quant));
     m->picks = malloc((size_t)m->vocab * sizeof(struct pick));
     m->ids = malloc((size_t)m->capacity * sizeof(int32_t));
     m->logits = calloc((size_t)m->vocab, sizeof(float));
@@ -675,7 +681,7 @@ static void work_open(struct llm * m) {
     m->slab = malloc((size_t)SLAB * (size_t)widest * sizeof(float));
     m->faults += m->slab != NULL ? 0 : 1;
 #endif
-    m->faults += m->block != NULL && m->lut != NULL && m->picks != NULL &&
+    m->faults += m->block != NULL && m->quant != NULL && m->picks != NULL &&
                  m->ids != NULL && m->logits != NULL ? 0 : 1;
 }
 
@@ -867,7 +873,7 @@ void llm_close(struct llm * m) {
         free(m->token_size);
         free(m->token_type);
         free(m->signs);
-        free(m->lut);
+        free(m->quant);
         free(m->slab);
         free(m->block);
         free(m->picks);
@@ -979,31 +985,56 @@ static float block_scale(const uint8_t * block) {
     return (float)scale;
 }
 
-static void lut_rows(struct llm * m, const void * job, int32_t begin,
-                     int32_t end) {
-    const float * x = job;
-    for (int32_t item = begin; item < end; item++) {
-        const int32_t s = item / PACKED;
-        const int32_t b = item % PACKED;
-        float * row = m->lut + (size_t)item * VALUES;
-        for (int32_t v = 0; v < VALUES; v++) {
-            row[v] = 0.0f;
-        }
+static void quant_block(struct quant * q, const float * x) {
+    float most = 0.0f;
+    for (int32_t i = 0; i < BLOCK; i++) {
+        most = fmaxf(most, fabsf(x[i]));
+    }
+    const float inverse = most > 0.0f ? 127.0f / most : 0.0f;
+    memset(q->x, 0, sizeof q->x);
+    q->scale = most / 127.0f;
+    q->sum = 0;
+    for (int32_t b = 0; b < PACKED; b++) {
         for (int32_t n = 0; n < (b < 24 ? 5 : 4); n++) {
-            const float xv = x[s * BLOCK + trit_position(b, n)];
-            for (int32_t v = 0; v < VALUES; v++) {
-                row[v] += m->trit[n][v] * xv;
-            }
+            const int8_t v = (int8_t)lrintf(x[trit_position(b, n)] *
+                                            inverse);
+            q->x[n * LANES + b] = v;
+            q->sum += v;
         }
     }
 }
 
-static void lut(struct llm * m, const float * x, int32_t rows,
-                int32_t width) {
-    if (rows == 1) {
-        parallel(m, lut_rows, x, width / BLOCK * PACKED,
-                 (int64_t)width / BLOCK * PACKED * VALUES * 5);
+static void quant_blocks(struct llm * m, const void * job, int32_t begin,
+                         int32_t end) {
+    const float * x = job;
+    for (int32_t s = begin; s < end; s++) {
+        quant_block(&m->quant[s], x + (size_t)s * BLOCK);
     }
+}
+
+static void quantize(struct llm * m, const float * x, int32_t rows,
+                     int32_t width) {
+    if (rows == 1) {
+        parallel(m, quant_blocks, x, width / BLOCK, (int64_t)width * 8);
+    }
+}
+
+static int32_t block_dot(const uint8_t * block, const struct quant * q) {
+    uint8_t packed[LANES] = { 0 };
+    int8_t digits[DIGITS * LANES];
+    int32_t sum = -q->sum;
+    memcpy(packed, block, PACKED);
+    for (int32_t n = 0; n < DIGITS; n++) {
+        for (int32_t b = 0; b < LANES; b++) {
+            const uint16_t w = (uint16_t)(packed[b] * 3);
+            digits[n * LANES + b] = (int8_t)(w >> 8);
+            packed[b] = (uint8_t)w;
+        }
+    }
+    for (int32_t i = 0; i < DIGITS * LANES; i++) {
+        sum += digits[i] * q->x[i];
+    }
+    return sum;
 }
 
 struct product {
@@ -1029,12 +1060,8 @@ static void product_rows(struct llm * m, const void * job, int32_t begin,
         float sum = 0.0f;
         for (int32_t s = 0; s < segments; s++) {
             const uint8_t * block = row + s * BLOCK_BYTES;
-            const float * lut = m->lut + (size_t)s * PACKED * VALUES;
-            float part = 0.0f;
-            for (int32_t b = 0; b < PACKED; b++) {
-                part += lut[b * VALUES + block[b]];
-            }
-            sum += part * block_scale(block);
+            sum += (float)block_dot(block, &m->quant[s]) *
+                   block_scale(block) * m->quant[s].scale;
         }
         p->out[r] = sum;
     }
@@ -1173,7 +1200,7 @@ static void project(struct llm * m, float * out, const uint8_t * w,
         rotate(m, x + (size_t)r * width, x + (size_t)r * width, width,
                false);
     }
-    lut(m, x, rows, width);
+    quantize(m, x, rows, width);
     matmul(m, out, w, x, rows, outs, width);
 }
 
@@ -1427,7 +1454,7 @@ static void normed(struct llm * m, const float * x, const float * weight,
         rotate(m, w->rotated + (size_t)r * m->dim,
                w->normed + (size_t)r * m->dim, m->dim, false);
     }
-    lut(m, w->rotated, rows, m->dim);
+    quantize(m, w->rotated, rows, m->dim);
 }
 
 static void forward(struct llm * m, const int32_t * ids, int32_t rows,

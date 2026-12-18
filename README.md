@@ -57,11 +57,11 @@ on top of the mapped 409 MiB model.
 
 | device | threads | pp512 plain | pp512 BLAS | tg128 | memory |
 |---|--:|--:|--:|--:|--:|
-| MacBook Pro, M5 Max | 13 | 298 | 266 | 54.1 | 136 MiB |
-| iPhone 16e, A18 | 4 | 38.5 | 106.5 | 6.8 | 98 MiB |
-| iPad mini 6, A15 | 4 | 34.7 | 96.5 | 7.7 | 96 MiB |
-| iPhone 12 mini, A14 | 4 | 28.9 | 79.3 | 6.2 | 96 MiB |
-| iPhone SE 2, A13 | 4 | 18.4 | 45.1 | 4.5 | 95 MiB |
+| MacBook Pro, M5 Max | 13 | 295 | 263 | 102.8 | 135 MiB |
+| iPhone 16e, A18 | 4 | 44.0 | 129.5 | 12.6 | 98 MiB |
+| iPad mini 6, A15 | 4 | 31.8 | 92.6 | 8.8 | 95 MiB |
+| iPhone 12 mini, A14 | 4 | 30.1 | 83.4 | 7.5 | 95 MiB |
+| iPhone SE 2, A13 | 4 | 18.4 | 51.6 | 5.5 | 94 MiB |
 
 `-DBLAS` is the default on Apple. Each cell is the median of 10
 rounds of a Release build. The rounds are 2 runs of 5 after a warm-up

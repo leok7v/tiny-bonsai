@@ -148,7 +148,7 @@ static struct llm * fake_open(int32_t threads) {
     m->random = 0x9E3779B97F4A7C15ull;
     m->picks = malloc(SAMPLES * sizeof(struct pick));
     m->logits = calloc(SAMPLES, sizeof(float));
-    m->lut = malloc((size_t)WIDTH / BLOCK * PACKED * VALUES * sizeof(float));
+    m->quant = malloc((size_t)WIDTH / BLOCK * sizeof(struct quant));
 #ifdef BLAS
     m->slab = malloc((size_t)SLAB * WIDTH * sizeof(float));
 #endif
@@ -183,7 +183,7 @@ static void kernel_close(struct kernel * k) {
 static float product_gap(struct kernel * k, int32_t rows, bool slab) {
     float * kept = k->m->slab;
     k->m->slab = slab ? kept : NULL;
-    lut(k->m, k->x, rows, WIDTH);
+    quantize(k->m, k->x, rows, WIDTH);
     matmul(k->m, k->out, k->w, k->x, rows, OUTS, WIDTH);
     k->m->slab = kept;
     return gap(k->out, k->ref, rows * OUTS);
@@ -207,7 +207,7 @@ static bool trit_table_decodes_base_three_digits(struct kernel * k) {
 }
 
 static bool decode_row_matches_reference(struct kernel * k) {
-    return product_gap(k, 1, false) < 1e-5f;
+    return product_gap(k, 1, false) < 1e-2f;
 }
 
 static bool prefill_tiles_match_reference(struct kernel * k) {
