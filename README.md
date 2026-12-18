@@ -49,6 +49,10 @@ On Apple it is on by default. `make FLAGS=` builds without it. The
 ternary weights always stay packed in the mapped file. A float copy
 would take about 5.5 GB.
 
+On an x86 CPU with AVX-512 VNNI, `-march=native` selects a decode dot
+with `vpdpbusd`, the one place with intrinsics. Every other CPU
+runs the plain C loop, which clang turns into `sdot` on ARM.
+
 ## Speed and memory
 
 The 2B at depth 0, in tokens a second: pp512 reads a prompt of 512
@@ -69,6 +73,10 @@ round, the builds in turn, 90 s idle before each run on the phones.
 tg128 is the `-DBLAS` build. Decode does not go through BLAS.
 `make bench DEVICE=<udid> FLAGS="..."` runs it on a connected device,
 and `./bonsai-app --bench 5` on the Mac.
+
+The Xeon was a Cascade Lake, 4 vCPU at 2.8 GHz, Linux, 3 threads. There
+the `vpdpbusd` decode reads tg128 at about 13.8 tokens a second, and
+pp512 reads about 32. The plain C loop decodes there at about 6.
 
 ## Credits
 
