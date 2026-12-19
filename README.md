@@ -56,14 +56,17 @@ Cascade Lake Xeon of the table, the plain C loop decodes at about 6.
 
 ## Speed and memory
 
-The 2B at depth 0, in tokens a second: pp512 reads a prompt of 512
-tokens, tg128 writes 128 tokens. Memory is the footprint after the run,
-on top of the mapped 409 MiB model.
+At depth 0, in tokens a second: pp512 reads a prompt of 512 tokens,
+tg128 writes 128 tokens. Memory is the footprint after the run, on top of
+the mapped model, 409 MiB for the 2B and 906 MiB for the 4B. A row is the
+2B unless it names the 4B.
 
 | device | threads | pp512 plain | pp512 BLAS | tg128 | memory |
 |---|--:|--:|--:|--:|--:|
 | MacBook Pro, M5 Max | 13 | 295 | 263 | 102.8 | 135 MiB |
 | iPhone 16e, A18 | 4 | 44.0 | 129.5 | 12.6 | 98 MiB |
+| iPad mini 7, A17 Pro | 4 | 40.6 | 146 | 13.0 | 98 MiB |
+| iPad mini 7, A17 Pro, 4B | 4 | 14.6 | 46.3 | 5.1 | 159 MiB |
 | iPad mini 6, A15 | 4 | 31.8 | 92.6 | 8.8 | 95 MiB |
 | iPhone 12 mini, A14 | 4 | 30.1 | 83.4 | 7.5 | 95 MiB |
 | iPhone SE 2, A13 | 4 | 18.4 | 51.6 | 5.5 | 94 MiB |
@@ -72,7 +75,9 @@ on top of the mapped 409 MiB model.
 `-DBLAS` is the default on Apple. Each cell is the median of 10
 rounds of a Release build. The rounds are 2 runs of 5 after a warm-up
 round, the builds in turn, 90 s idle before each run on the phones.
+The iPad mini 7 rows are 1 run of 5 for each build, after 30 s idle.
 tg128 is the `-DBLAS` build. Decode does not go through BLAS.
+
 `make bench DEVICE=<udid> FLAGS="..."` runs it on a connected device,
 and `./bonsai-app --bench 5` on the Mac.
 
