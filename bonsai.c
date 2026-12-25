@@ -197,6 +197,7 @@ struct llm {
     struct work work;
     struct pool pool;
     struct bytes fed;
+    bool replying;
     int32_t * ids;
     float * logits;
     uint64_t random;
@@ -2029,13 +2030,14 @@ static bool chat_feed(struct llm * m, const struct bytes * prompt) {
     const bool kept = m->fed.length == 0 ||
                       (m->fed.length < prompt->length &&
                        memcmp(m->fed.data, prompt->data, m->fed.length) == 0);
-    if (!kept) {
+    const char * rest = prompt->data + (kept ? m->fed.length : 0);
+    const int32_t room = m->capacity - (kept ? m->position : 0);
+    const int32_t count = llm_encode(m, rest, m->ids, m->capacity);
+    const bool fits = count <= room;
+    if (fits && !kept) {
         llm_reset(m);
     }
-    const char * rest = prompt->data + m->fed.length;
-    const int32_t room = m->capacity - m->position;
-    const int32_t count = llm_encode(m, rest, m->ids, m->capacity);
-    const bool fed = count <= room && llm_feed(m, m->ids, count, m->logits);
+    const bool fed = fits && llm_feed(m, m->ids, count, m->logits);
     if (fed) {
         bytes_add(&m->fed, rest);
     }
@@ -2160,10 +2162,15 @@ static int32_t chat_reply(struct llm * m, const struct llm_reply * r) {
 int32_t llm_chat(struct llm * m, const char * const * roles,
                  const char * const * contents, int32_t count,
                  const struct llm_reply * reply) {
-    struct bytes prompt = { 0 };
-    chat_render(&prompt, roles, contents, count, reply->think);
-    const int32_t made = chat_feed(m, &prompt) ? chat_reply(m, reply) : -1;
-    free(prompt.data);
+    int32_t made = -1;
+    if (!m->replying) {
+        struct bytes prompt = { 0 };
+        chat_render(&prompt, roles, contents, count, reply->think);
+        m->replying = chat_feed(m, &prompt);
+        made = m->replying ? chat_reply(m, reply) : -1;
+        m->replying = false;
+        free(prompt.data);
+    }
     return made;
 }
 
@@ -2560,6 +2567,14 @@ static int32_t messages_read(struct bytes * fields, const char * body,
     return read;
 }
 
+static bool zero_inside(const struct bytes * fields, int32_t count) {
+    int32_t i = 0;
+    while (i < count && strlen(fields[i].data) == fields[i].length) {
+        i++;
+    }
+    return i < count;
+}
+
 static int chat(struct server * s, int fd, const struct request * r) {
     const char * body = r->body.data != NULL ? r->body.data : "";
     const char * end = body + r->body.length;
@@ -2593,11 +2608,14 @@ static int chat(struct server * s, int fd, const struct request * r) {
     for (int32_t i = 0; made && i < 2 * count; i++) {
         texts[i] = fields[i].data;
     }
-    const bool opened = made && (!c.stream ||
-                                 send_all(fd, events, strlen(events)));
-    const int status = chat_answer(&c, opened ?
-        llm_chat(s->m, texts, texts + count, count, &reply) : -1,
-        reply.limit);
+    const bool zero = made && zero_inside(fields, 2 * count);
+    const bool opened = made && !zero &&
+                        (!c.stream || send_all(fd, events, strlen(events)));
+    const int status = zero ?
+        error_send(fd, 400, "a message holds a zero character") :
+        chat_answer(&c, opened ?
+            llm_chat(s->m, texts, texts + count, count, &reply) : -1,
+            reply.limit);
     for (int32_t i = 0; fields != NULL && i < 2 * count; i++) {
         free(fields[i].data);
     }

@@ -442,15 +442,17 @@ static bool request_read_parses_and_refuses(struct kernel * k) {
     return whole && short_refused && huge_refused;
 }
 
-static int route_status(const char * method, const char * path,
-                        char * reply, size_t capacity) {
-    struct server s = { 0 };
+static int route_status(struct llm * m, const char * method,
+                        const char * path, const char * body, char * reply,
+                        size_t capacity) {
+    struct server s = { .m = m };
     struct request r = { 0 };
     int pair[2] = { -1, -1 };
     const bool opened = socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0;
     int status = 0;
     snprintf(r.method, sizeof r.method, "%s", method);
     snprintf(r.path, sizeof r.path, "%s", path);
+    bytes_add(&r.body, body);
     if (opened) {
         status = route(&s, pair[0], &r);
         shutdown(pair[0], SHUT_WR);
@@ -459,6 +461,7 @@ static int route_status(const char * method, const char * path,
         close(pair[0]);
         close(pair[1]);
     }
+    free(r.body.data);
     return status;
 }
 
@@ -466,9 +469,11 @@ static bool routes_answer_models_and_not_found(struct kernel * k) {
     char models[1024];
     char missing[1024];
     (void)k;
-    return route_status("GET", "/v1/models", models, sizeof models) == 200 &&
+    return route_status(NULL, "GET", "/v1/models", "", models,
+                        sizeof models) == 200 &&
            strstr(models, "\"bonsai\"") != NULL &&
-           route_status("GET", "/nope", missing, sizeof missing) == 404 &&
+           route_status(NULL, "GET", "/nope", "", missing,
+                        sizeof missing) == 404 &&
            strstr(missing, "404") != NULL;
 }
 
@@ -749,6 +754,85 @@ static bool sink_refusal_stops_and_closes_the_turn(struct model * t) {
     return made >= 1 && made <= 2 && c.calls == 1 && closed;
 }
 
+static bool same_bytes(const struct bytes * a, const struct bytes * b) {
+    return a->length == b->length && a->length > 0 &&
+           memcmp(a->data, b->data, a->length) == 0;
+}
+
+static bool refused_chat_keeps_the_old_chat(struct model * t) {
+    struct llm * m = llm_open(t->path, SMALLEST, 2);
+    struct collect c = { 0 };
+    struct bytes before = { 0 };
+    const struct llm_reply r = greedy_reply(&c, 4);
+    const char * roles[] = { "user" };
+    const char * small[] = { "2+2=" };
+    const char * large[] = { story };
+    const bool chatted = m != NULL && llm_chat(m, roles, small, 1, &r) > 0;
+    const int32_t position = chatted ? llm_position(m) : 0;
+    if (chatted) {
+        bytes_push(&before, m->fed.data, m->fed.length);
+    }
+    const bool kept = chatted && llm_chat(m, roles, large, 1, &r) == -1 &&
+                      llm_position(m) == position &&
+                      same_bytes(&m->fed, &before);
+    free(before.data);
+    free(c.text.data);
+    llm_close(m);
+    return kept;
+}
+
+static bool zero_character_in_a_message_is_refused(struct model * t) {
+    char reply[4096];
+    llm_reset(t->m);
+    return route_status(t->m, "POST", "/v1/chat/completions",
+                        "{\"messages\":[{\"role\":\"user\",\"content\":"
+                        "\"What is the capital of France?\\u0000 And of "
+                        "Germany?\"}],\"temperature\":0,\"max_tokens\":4,"
+                        "\"stream\":true}", reply, sizeof reply) == 400 &&
+           strstr(reply, "HTTP/1.1 400") == reply &&
+           strstr(reply, "zero character") != NULL &&
+           llm_position(t->m) == 0;
+}
+
+struct nested {
+    struct llm * m;
+    struct collect outer;
+    struct collect inner;
+    int32_t made;
+};
+
+static bool nested_sink(void * context, const char * text, int32_t length) {
+    struct nested * n = context;
+    const struct llm_reply r = greedy_reply(&n->inner, 4);
+    const char * roles[] = { "user" };
+    const char * contents[] = { "2+2=" };
+    if (n->outer.calls == 0) {
+        n->made = llm_chat(n->m, roles, contents, 1, &r);
+    }
+    return collect_sink(&n->outer, text, length);
+}
+
+static bool chat_inside_a_reply_is_refused(struct model * t) {
+    struct nested n = { .m = t->m };
+    struct llm_reply r = greedy_reply(NULL, 8);
+    struct bytes want = { 0 };
+    const char * roles[] = { "user" };
+    const char * contents[] = { "What is the capital of France?" };
+    r.sink = nested_sink;
+    r.context = &n;
+    llm_reset(t->m);
+    const int32_t made = llm_chat(t->m, roles, contents, 1, &r);
+    chat_render(&want, roles, contents, 1, false);
+    bytes_push(&want, n.outer.text.data, n.outer.text.length);
+    bytes_add(&want, "<|im_end|>\n");
+    const bool kept = made > 0 && n.made == -1 && n.inner.calls == 0 &&
+                      same_bytes(&t->m->fed, &want);
+    free(want.data);
+    free(n.outer.text.data);
+    free(n.inner.text.data);
+    return kept;
+}
+
 static bool think_budget_closes_and_answers(struct model * t) {
     struct collect c = { 0 };
     struct llm_reply r = greedy_reply(&c, 160);
@@ -887,6 +971,10 @@ static const struct check checks[] = {
       chat_reuses_the_prefix_of_a_follow_up },
     { "sink refusal stops and closes the turn",
       sink_refusal_stops_and_closes_the_turn },
+    { "refused chat keeps the old chat", refused_chat_keeps_the_old_chat },
+    { "zero character in a message is refused",
+      zero_character_in_a_message_is_refused },
+    { "chat inside a reply is refused", chat_inside_a_reply_is_refused },
     { "think budget closes and answers", think_budget_closes_and_answers },
     { "state load resumes the same text", state_load_resumes_the_same_text },
     { "state load refuses and keeps the model",
