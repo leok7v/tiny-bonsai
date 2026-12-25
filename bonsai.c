@@ -34,7 +34,7 @@ enum { BLOCK = 128, BLOCK_BYTES = 28, PACKED = 26, VALUES = 256, F32 = 0,
        PTQ1_0 = 143, STRING = 8, ARRAY = 9, I32 = 5, WORD = 256, NAME = 96,
        WIDTHS = 8, CONTEXT = 65536, SPINS = 100000, READ = 512,
        WRITE = 128, CHUNK = 128, TILE = 4, PIECE = 256, SMALL = 65536,
-       SLAB = 512, DIGITS = 5, LANES = 32 };
+       SLAB = 512, DIGITS = 5, LANES = 32, NEST = 8 };
 
 static const int32_t scalar_bytes[13] = { 1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8,
                                           8, 8 };
@@ -183,6 +183,7 @@ struct llm {
     const uint8_t ** token_text;
     int32_t * token_size;
     int32_t * token_type;
+    int32_t type_count;
     struct table vocabulary;
     struct table merges;
     struct layer * layer;
@@ -224,6 +225,8 @@ static double number(const uint8_t * p, uint32_t type) {
     memcpy(&f, &bits, sizeof f);
     memcpy(&d, &bits, sizeof d);
     return type == 6 ? (double)f : type == 12 ? d :
+           type == 1 ? (double)(int8_t)bits :
+           type == 3 ? (double)(int16_t)bits :
            type == 5 ? (double)(int32_t)bits :
            type == 11 ? (double)(int64_t)bits : (double)bits;
 }
@@ -275,13 +278,14 @@ static void table_put(struct table * t, const uint8_t * key, int32_t size,
 }
 
 static bool table_open(struct table * t, uint64_t count) {
+    const bool fits = count <= UINT32_MAX / 4;
     uint32_t slots = 1024;
-    while (slots < 2 * count + 2) {
+    while (fits && slots < 2 * count + 2) {
         slots *= 2;
     }
-    t->key = calloc(slots, sizeof(uint8_t *));
-    t->size = calloc(slots, sizeof(int32_t));
-    t->value = calloc(slots, sizeof(int32_t));
+    t->key = fits ? calloc(slots, sizeof(uint8_t *)) : NULL;
+    t->size = fits ? calloc(slots, sizeof(int32_t)) : NULL;
+    t->value = fits ? calloc(slots, sizeof(int32_t)) : NULL;
     t->slots = slots;
     return t->key != NULL && t->size != NULL && t->value != NULL;
 }
@@ -299,9 +303,10 @@ static const uint8_t * span_end(const uint8_t * p, const uint8_t * end,
 }
 
 static const uint8_t * value_end(const uint8_t * p, const uint8_t * end,
-                                 uint32_t type);
+                                 uint32_t type, int32_t depth);
 
-static const uint8_t * array_end(const uint8_t * p, const uint8_t * end) {
+static const uint8_t * array_end(const uint8_t * p, const uint8_t * end,
+                                 int32_t depth) {
     const uint8_t * at = span_end(p, end, 12);
     const uint32_t type = at != NULL ? le32(p) : 0;
     const uint64_t count = at != NULL ? le64(p + 4) : 0;
@@ -310,19 +315,19 @@ static const uint8_t * array_end(const uint8_t * p, const uint8_t * end) {
         at = count <= (uint64_t)(end - at) / size ? at + count * size : NULL;
     }
     for (uint64_t i = 0; at != NULL && size == 0 && i < count; i++) {
-        at = value_end(at, end, type);
+        at = value_end(at, end, type, depth);
     }
     return at;
 }
 
 static const uint8_t * value_end(const uint8_t * p, const uint8_t * end,
-                                 uint32_t type) {
+                                 uint32_t type, int32_t depth) {
     const uint8_t * body = type == STRING ? span_end(p, end, 8) : NULL;
     const uint8_t * at = NULL;
     if (type == STRING) {
         at = body != NULL ? span_end(body, end, le64(p)) : NULL;
     } else if (type == ARRAY) {
-        at = array_end(p, end);
+        at = depth < NEST ? array_end(p, end, depth + 1) : NULL;
     } else if (type < 13 && scalar_bytes[type] > 0) {
         at = span_end(p, end, (uint64_t)scalar_bytes[type]);
     }
@@ -335,12 +340,12 @@ static bool gguf_valid(const struct llm * m) {
     const uint64_t tensors = le64(m->file + 8);
     const uint8_t * at = m->file + 24;
     for (uint64_t i = 0; at != NULL && i < pairs; i++) {
-        const uint8_t * key = value_end(at, end, STRING);
+        const uint8_t * key = value_end(at, end, STRING, 0);
         const uint8_t * typed = span_end(key, end, 4);
-        at = typed != NULL ? value_end(typed, end, le32(key)) : NULL;
+        at = typed != NULL ? value_end(typed, end, le32(key), 0) : NULL;
     }
     for (uint64_t i = 0; at != NULL && i < tensors; i++) {
-        const uint8_t * name = value_end(at, end, STRING);
+        const uint8_t * name = value_end(at, end, STRING, 0);
         const uint8_t * shape = span_end(name, end, 4);
         const uint32_t dims = shape != NULL ? le32(name) : 0;
         at = shape != NULL && dims <= 4 ?
@@ -373,59 +378,69 @@ static void value_skip(struct llm * m, uint32_t type) {
 static void tokens_read(struct llm * m) {
     const uint64_t count = le64(m->cursor + 4);
     const uint8_t * p = m->cursor + 12;
-    m->vocab = (int32_t)count;
-    m->token_text = calloc((size_t)count + 1, sizeof(uint8_t *));
-    m->token_size = calloc((size_t)count + 1, sizeof(int32_t));
-    const bool made = table_open(&m->vocabulary, count) &&
-                      m->token_text != NULL && m->token_size != NULL;
-    for (int32_t i = 0; i < m->vocab && made; i++) {
+    const bool opened = le32(m->cursor) == STRING &&
+                        table_open(&m->vocabulary, count);
+    m->vocab = opened ? (int32_t)count : 0;
+    m->token_text = calloc((size_t)m->vocab + 1, sizeof(uint8_t *));
+    m->token_size = calloc((size_t)m->vocab + 1, sizeof(int32_t));
+    const bool made = opened && m->token_text != NULL &&
+                      m->token_size != NULL;
+    int32_t i = 0;
+    while (made && i < m->vocab && le64(p) < INT32_MAX) {
         m->token_size[i] = (int32_t)le64(p);
         m->token_text[i] = p + 8;
         table_put(&m->vocabulary, m->token_text[i], m->token_size[i], i);
         p += 8 + m->token_size[i];
+        i++;
     }
-    m->faults += made ? 0 : 1;
+    m->faults += made && i == m->vocab ? 0 : 1;
 }
 
 static void merges_read(struct llm * m) {
     const uint64_t count = le64(m->cursor + 4);
     const uint8_t * p = m->cursor + 12;
-    const bool made = table_open(&m->merges, count);
-    for (uint64_t i = 0; i < count && made; i++) {
+    const bool made = le32(m->cursor) == STRING &&
+                      table_open(&m->merges, count);
+    uint64_t i = 0;
+    while (made && i < count && le64(p) < INT32_MAX) {
         table_put(&m->merges, p + 8, (int32_t)le64(p), (int32_t)i);
         p += 8 + le64(p);
+        i++;
     }
-    m->faults += made ? 0 : 1;
+    m->faults += made && i == count ? 0 : 1;
 }
 
 static void types_read(struct llm * m) {
     const uint64_t count = le64(m->cursor + 4);
-    const bool typed = le32(m->cursor) == I32;
-    m->token_type = calloc((size_t)count + 1, sizeof(int32_t));
-    for (uint64_t i = 0; typed && i < count && m->token_type != NULL; i++) {
+    const bool typed = le32(m->cursor) == I32 && count <= INT32_MAX;
+    m->token_type = typed ? calloc((size_t)count + 1, sizeof(int32_t)) : NULL;
+    m->type_count = m->token_type != NULL ? (int32_t)count : 0;
+    for (int64_t i = 0; i < m->type_count; i++) {
         m->token_type[i] = (int32_t)le32(m->cursor + 12 + i * 4);
     }
-    m->faults += typed && m->token_type != NULL ? 0 : 1;
+    m->faults += m->token_type != NULL ? 0 : 1;
 }
 
 static void widths_read(struct llm * m) {
     const uint64_t count = le64(m->cursor + 4);
-    m->width_count = count < WIDTHS ? (int32_t)count : WIDTHS;
+    const bool typed = le32(m->cursor) == I32 && count <= WIDTHS;
+    m->width_count = typed ? (int32_t)count : 0;
     for (int32_t i = 0; i < m->width_count; i++) {
         m->widths[i] = (int32_t)le32(m->cursor + 12 + i * 4);
     }
-    m->faults += count <= WIDTHS && le32(m->cursor) == I32 ? 0 : 1;
+    m->faults += typed ? 0 : 1;
 }
 
 static void signs_read(struct llm * m) {
     const uint64_t count = le64(m->cursor + 4);
-    m->signs = malloc((size_t)count * sizeof(float));
+    const bool typed = le32(m->cursor) == I32 && count <= INT32_MAX;
+    m->signs = typed ? malloc((size_t)count * sizeof(float)) : NULL;
     m->sign_count = m->signs != NULL ? (int32_t)count : 0;
-    for (int32_t i = 0; i < m->sign_count; i++) {
+    for (int64_t i = 0; i < m->sign_count; i++) {
         m->signs[i] = (int32_t)le32(m->cursor + 12 + i * 4) < 0 ? -1.0f :
                       1.0f;
     }
-    m->faults += m->signs != NULL && le32(m->cursor) == I32 ? 0 : 1;
+    m->faults += m->signs != NULL ? 0 : 1;
 }
 
 static void array_read(struct llm * m, const uint8_t * key, uint64_t size) {
@@ -463,9 +478,11 @@ static void scalar_read(struct llm * m, const uint8_t * key, uint64_t size,
         { "general.alignment", &m->alignment }
     };
     const double value = number(m->cursor, type);
+    const int32_t whole = value >= INT32_MIN && value <= INT32_MAX ?
+                          (int32_t)value : -1;
     for (size_t i = 0; i < sizeof ints / sizeof ints[0]; i++) {
         if (key_is(key, size, ints[i].name)) {
-            *ints[i].slot = (int32_t)value;
+            *ints[i].slot = whole;
         }
     }
     if (key_is(key, size, "qwen35.rope.freq_base")) {
@@ -570,14 +587,41 @@ static int32_t larger(int32_t a, int32_t b) {
     return a > b ? a : b;
 }
 
+static int32_t shape(int64_t n) {
+    return n > 0 && n <= INT32_MAX ? (int32_t)n : -1;
+}
+
 static void config_derive(struct llm * m, int32_t context) {
     const int32_t wanted = context > 0 ? context : CONTEXT;
-    m->key = m->dstate * m->scans;
-    m->value = m->dstate * m->vheads;
-    m->conv = 2 * m->key + m->value;
-    m->wide = m->heads * m->head;
-    m->kv = m->groups * m->head;
+    m->key = shape((int64_t)m->dstate * m->scans);
+    m->value = shape((int64_t)m->dstate * m->vheads);
+    m->conv = shape(2 * (int64_t)m->key + m->value);
+    m->wide = shape((int64_t)m->heads * m->head);
+    m->kv = shape((int64_t)m->groups * m->head);
     m->capacity = wanted < m->context ? wanted : m->context;
+}
+
+static bool signs_fit(const struct llm * m) {
+    int64_t total = 0;
+    int32_t i = 0;
+    while (i < m->width_count && m->widths[i] >= 0) {
+        total += m->widths[i];
+        i++;
+    }
+    return i == m->width_count && total <= m->sign_count;
+}
+
+static bool shapes_fit(const struct llm * m) {
+    const int32_t rows[] = { m->dim, m->ffn, m->value, m->conv, m->wide,
+                             m->kv, m->key };
+    size_t i = 0;
+    while (i < sizeof rows / sizeof rows[0] && rows[i] > 0 &&
+           rows[i] <= INT32_MAX / (2 * CHUNK)) {
+        i++;
+    }
+    return i == sizeof rows / sizeof rows[0] &&
+           m->value <= INT32_MAX / m->dstate &&
+           m->heads <= INT32_MAX / m->capacity;
 }
 
 static bool config_valid(const struct llm * m) {
@@ -585,10 +629,12 @@ static bool config_valid(const struct llm * m) {
     bool fits = m->layers > 0 && m->heads > 0 && m->groups > 0 &&
                 m->heads % m->groups == 0 && m->head > 0 && m->rot > 0 &&
                 m->rot <= m->head && m->dstate > 0 && m->scans > 0 &&
-                m->vheads % m->scans == 0 && m->kernel > 1 &&
-                m->interval > 0 && m->had > 0 && m->capacity > 0 &&
+                m->vheads > 0 && m->vheads % m->scans == 0 &&
+                m->kernel > 1 && m->interval > 0 && m->had > 0 &&
+                (m->had & (m->had - 1)) == 0 && m->capacity > 0 &&
                 m->vocab > 0 && m->eps > 0.0f && m->rope_base > 0.0f &&
-                m->token_type != NULL && m->merges.key != NULL;
+                m->type_count >= m->vocab && m->merges.key != NULL &&
+                shapes_fit(m) && signs_fit(m);
     for (size_t i = 0; i < sizeof widths / sizeof widths[0]; i++) {
         fits = fits && widths[i] % m->had == 0 && widths[i] % BLOCK == 0 &&
                signs_for(m, widths[i]) != NULL;
@@ -676,11 +722,12 @@ static void work_carve(struct llm * m, float * at) {
 static void work_open(struct llm * m) {
     const int32_t widest = larger(larger(m->dim, m->ffn),
                                   larger(m->value, m->wide));
-    const size_t row = (size_t)(4 * m->dim + 2 * m->conv + 2 * m->value +
-                                2 * m->vheads + 2 * m->ffn + 4 * m->wide +
-                                2 * m->kv);
+    const size_t row = 4 * (size_t)m->dim + 2 * (size_t)m->conv +
+                       2 * (size_t)m->value + 2 * (size_t)m->vheads +
+                       2 * (size_t)m->ffn + 4 * (size_t)m->wide +
+                       2 * (size_t)m->kv;
     const size_t total = CHUNK * row +
-                         (size_t)(2 * m->vheads * m->dstate) +
+                         2 * (size_t)m->vheads * (size_t)m->dstate +
                          (size_t)m->heads * (size_t)m->capacity;
     m->block = malloc(total * sizeof(float));
     m->quant = malloc((size_t)widest / BLOCK * sizeof(struct quant));
@@ -1587,7 +1634,7 @@ bool llm_feed(struct llm * m, const int32_t * ids, int32_t count,
         valid++;
     }
     const bool fits = count > 0 && valid == count &&
-                      m->position + count <= m->capacity;
+                      count <= m->capacity - m->position;
     for (int32_t at = 0; at < count && fits; at += CHUNK) {
         const int32_t rows = count - at < CHUNK ? count - at : CHUNK;
         forward(m, ids + at, rows, at + rows == count ? logits : NULL);
@@ -1854,6 +1901,7 @@ static int32_t nucleus(struct llm * m, const float * logits, float peak,
     int32_t i = 0;
     float total = 0.0f;
     float sum = 0.0f;
+    m->picks[0] = (struct pick){ .p = 0.0f, .id = 0 };
     for (int32_t id = 0; id < m->vocab; id++) {
         const float p = expf((logits[id] - peak) / temperature);
         if (p > 1e-6f) {
@@ -1934,7 +1982,7 @@ static double rung_round(struct llm * m, const int32_t * deep, int32_t depth,
 static double rung(struct llm * m, const int32_t * deep, int32_t depth,
                    const int32_t * prompt, float * logits, int32_t rounds) {
     double slowest = 0.0;
-    for (int32_t round = 0; round <= rounds; round++) {
+    for (int64_t round = 0; round <= rounds; round++) {
         const double took = rung_round(m, deep, depth, prompt, logits,
                                        round == 0);
         slowest = took > slowest ? took : slowest;
@@ -1958,13 +2006,14 @@ int32_t llm_ladder(struct llm * m, const char * depths, int32_t rounds,
     printf("bonsai capacity %d threads %d %s %s\n", m->capacity,
            m->pool.count, __VERSION__, BONSAI_FLAGS);
     while (deep != NULL && logits != NULL && depth >= 0 &&
-           depth + READ + WRITE <= m->capacity && slowest <= budget) {
+           depth <= m->capacity - READ - WRITE && slowest <= budget) {
         slowest = rung(m, deep, depth, prompt, logits, rounds);
         list = list != NULL ? strchr(list, ',') : NULL;
         depth = list != NULL ? atoi(++list) : listed ? -1 :
-                depth == 0 ? READ : depth * 2;
+                depth == 0 ? READ :
+                depth <= INT32_MAX / 2 ? depth * 2 : INT32_MAX;
     }
-    if (depth >= 0 && depth + READ + WRITE > m->capacity) {
+    if (depth >= 0 && depth > m->capacity - READ - WRITE) {
         printf("d%d refused: capacity %d\n", depth, m->capacity);
     } else if (depth >= 0) {
         printf("d%d skipped: a round took %.1f s, budget %.1f s\n", depth,
@@ -2030,10 +2079,12 @@ static bool chat_feed(struct llm * m, const struct bytes * prompt) {
     const bool kept = m->fed.length == 0 ||
                       (m->fed.length < prompt->length &&
                        memcmp(m->fed.data, prompt->data, m->fed.length) == 0);
-    const char * rest = prompt->data + (kept ? m->fed.length : 0);
+    const size_t done = kept ? m->fed.length : 0;
+    const char * rest = prompt->data + done;
     const int32_t room = m->capacity - (kept ? m->position : 0);
-    const int32_t count = llm_encode(m, rest, m->ids, m->capacity);
-    const bool fits = count <= room;
+    const int32_t count = prompt->length - done < INT32_MAX ?
+                          llm_encode(m, rest, m->ids, m->capacity) : 0;
+    const bool fits = 0 < count && count <= room;
     if (fits && !kept) {
         llm_reset(m);
     }
@@ -2166,7 +2217,7 @@ int32_t llm_chat(struct llm * m, const char * const * roles,
     if (!m->replying) {
         struct bytes prompt = { 0 };
         chat_render(&prompt, roles, contents, count, reply->think);
-        m->replying = chat_feed(m, &prompt);
+        m->replying = prompt.data != NULL && chat_feed(m, &prompt);
         made = m->replying ? chat_reply(m, reply) : -1;
         m->replying = false;
         free(prompt.data);
@@ -2466,7 +2517,15 @@ static float json_number(const char * body, const char * end,
     const char * value = json_member(body, end, key);
     const bool numeric = value != NULL && *value != 0 &&
                          strchr("-.0123456789", *value) != NULL;
-    return numeric ? strtof(value, NULL) : fallback;
+    const float read = numeric ? strtof(value, NULL) : fallback;
+    return isfinite(read) ? read : fallback;
+}
+
+static int32_t json_int(const char * body, const char * end,
+                        const char * key, int32_t fallback) {
+    const float read = json_number(body, end, key, (float)fallback);
+    return read >= -2147483648.0f && read < 2147483648.0f ? (int32_t)read :
+           fallback;
 }
 
 static bool json_true(const char * body, const char * end, const char * key) {
@@ -2583,16 +2642,16 @@ static int chat(struct server * s, int fd, const struct request * r) {
     const struct llm_reply reply = {
         .temperature = json_number(body, end, "temperature", 0.7f),
         .top_p = json_number(body, end, "top_p", 0.8f),
-        .top_k = (int32_t)json_number(body, end, "top_k", 0.0f),
+        .top_k = json_int(body, end, "top_k", 0),
         .presence_penalty = json_number(body, end, "presence_penalty", 0.0f),
         .frequency_penalty =
             json_number(body, end, "frequency_penalty", 0.0f),
         .repetition_penalty =
             json_number(body, end, "repetition_penalty", 1.0f),
         .think = json_true(body, end, "think"),
-        .think_soft = (int32_t)json_number(body, end, "think_soft", 0.0f),
-        .think_hard = (int32_t)json_number(body, end, "think_hard", 0.0f),
-        .limit = (int32_t)json_number(body, end, "max_tokens", REPLY),
+        .think_soft = json_int(body, end, "think_soft", 0),
+        .think_hard = json_int(body, end, "think_hard", 0),
+        .limit = json_int(body, end, "max_tokens", REPLY),
         .sink = client_sink, .context = &c
     };
     int32_t count = 0;

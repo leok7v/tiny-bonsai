@@ -526,6 +526,161 @@ static bool gguf_valid_refuses_cut_and_lying_files(struct kernel * k) {
     return whole && cut == (int32_t)size - 24 && lying && array;
 }
 
+static size_t array_put(uint8_t * at, uint32_t type, uint64_t count) {
+    memcpy(at, &type, 4);
+    memcpy(at + 4, &count, 8);
+    return 12;
+}
+
+static bool gguf_valid_refuses_deep_arrays(struct kernel * k) {
+    const size_t depths[] = { NEST, NEST + 1, 1 << 20 };
+    int32_t valid = 0;
+    uint8_t * file = calloc(1, 64 + (depths[2] + 1) * 12);
+    (void)k;
+    for (size_t i = 0; file != NULL && i < 3; i++) {
+        size_t at = gguf_build(file, ARRAY, 0) - 11;
+        for (size_t n = 1; n < depths[i]; n++) {
+            at += array_put(file + at, ARRAY, 1);
+        }
+        at += array_put(file + at, I32, 0);
+        valid = valid * 2 + (gguf_valid_of(file, at) ? 1 : 0);
+    }
+    free(file);
+    return valid == 4;
+}
+
+static bool small_integers_keep_their_sign(struct kernel * k) {
+    const uint8_t ones[8] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                              0xFF };
+    (void)k;
+    return number(ones, 0) == 255.0 && number(ones, 1) == -1.0 &&
+           number(ones, 2) == 65535.0 && number(ones, 3) == -1.0 &&
+           number(ones, I32) == -1.0;
+}
+
+static bool scalars_past_int32_are_refused(struct kernel * k) {
+    const double values[] = { 1e30, -1e30, NAN, 2147483648.0 };
+    const char * key = "qwen35.block_count";
+    int32_t refused = 0;
+    (void)k;
+    for (size_t i = 0; i < sizeof values / sizeof values[0]; i++) {
+        struct llm m = { .cursor = (const uint8_t *)&values[i] };
+        scalar_read(&m, (const uint8_t *)key, strlen(key), 12);
+        refused += m.layers == -1 ? 1 : 0;
+    }
+    return refused == 4;
+}
+
+static bool arrays_of_another_type_are_refused(struct kernel * k) {
+    void (* const readers[])(struct llm *) = { tokens_read, merges_read,
+        types_read, widths_read, signs_read };
+    uint8_t file[256] = { 0 };
+    int32_t refused = 0;
+    (void)k;
+    for (size_t i = 0; i < sizeof readers / sizeof readers[0]; i++) {
+        struct llm m = { .cursor = file };
+        array_put(file, i < 2 ? I32 : STRING, 2);
+        readers[i](&m);
+        refused += m.faults == 1 && m.vocab == 0 && m.type_count == 0 &&
+                   m.width_count == 0 && m.sign_count == 0 ? 1 : 0;
+        table_close(&m.vocabulary);
+        table_close(&m.merges);
+        free(m.token_text);
+        free(m.token_size);
+        free(m.token_type);
+        free(m.signs);
+    }
+    return refused == 5;
+}
+
+static bool table_open_refuses_too_many_keys(struct kernel * k) {
+    const uint64_t counts[] = { 1ull << 31, UINT64_MAX };
+    int32_t refused = 0;
+    (void)k;
+    for (size_t i = 0; i < 2; i++) {
+        struct table t = { 0 };
+        refused += table_open(&t, counts[i]) ? 0 : 1;
+        table_close(&t);
+    }
+    return refused == 2;
+}
+
+static struct llm config_of(float * signs, const uint8_t ** keys) {
+    const struct llm m = { .layers = 4, .dim = 128, .ffn = 128, .heads = 8,
+        .groups = 4, .head = 16, .rot = 8, .dstate = 8, .scans = 4,
+        .vheads = 16, .kernel = 4, .interval = 4, .context = 4096,
+        .had = 128, .rope_base = 1e6f, .eps = 1e-6f, .vocab = 2,
+        .type_count = 2, .widths = { 128 }, .width_count = 1,
+        .signs = signs, .sign_count = 128, .merges = { .key = keys } };
+    return m;
+}
+
+static bool config_refuses_shapes_that_do_not_fit(struct kernel * k) {
+    float signs[128] = { 0 };
+    const uint8_t * keys[1] = { NULL };
+    struct llm bad[10];
+    int32_t refused = 0;
+    (void)k;
+    for (size_t i = 0; i < 10; i++) {
+        bad[i] = config_of(signs, keys);
+    }
+    struct llm good = bad[0];
+    config_derive(&good, 0);
+    bad[0].had = 3;
+    bad[0].dim = 384;
+    bad[1].had = 96;
+    bad[2].type_count = 1;
+    bad[3].widths[1] = -128;
+    bad[3].width_count = 2;
+    bad[4].widths[1] = INT32_MAX;
+    bad[4].widths[2] = INT32_MAX;
+    bad[4].width_count = 3;
+    bad[5].heads = 1 << 28;
+    bad[6].vheads = 1 << 30;
+    bad[7].dstate = 1 << 16;
+    bad[7].vheads = 1 << 16;
+    bad[8].dim = 1 << 30;
+    bad[9].vheads = 0;
+    for (size_t i = 0; i < 10; i++) {
+        config_derive(&bad[i], 0);
+        refused += config_valid(&bad[i]) ? 0 : 1;
+    }
+    return config_valid(&good) && refused == 10;
+}
+
+static bool feed_refuses_a_count_past_int32(struct kernel * k) {
+    const int32_t ids[2] = { 0, 1 };
+    struct llm m = { .vocab = 2, .capacity = INT32_MAX,
+                     .position = INT32_MAX - 1 };
+    (void)k;
+    return !llm_feed(&m, ids, 2, NULL) && m.position == INT32_MAX - 1;
+}
+
+static bool sample_without_a_pick_gives_a_token(struct kernel * k) {
+    const float logits[SAMPLES] = { NAN, NAN, NAN, NAN, NAN, NAN };
+    k->m->picks[0] = (struct pick){ .p = 1.0f, .id = -5 };
+    return llm_sample(k->m, logits, 1.0f, 0.9f, 0) == 0;
+}
+
+static bool json_numbers_without_a_value_fall_back(struct kernel * k) {
+    const char * body = "{\"a\": 1e999, \"b\": -1e999, \"c\": -nan, "
+                        "\"d\": 2147483648, \"e\": -2147483648, "
+                        "\"f\": 1e30, \"g\": 40.9}";
+    const char * end = body + strlen(body);
+    const char * keys[] = { "a", "b", "c", "d", "f", "missing" };
+    int32_t fell = 0;
+    (void)k;
+    for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+        fell += json_int(body, end, keys[i], 5) == 5 ? 1 : 0;
+    }
+    return fell == 6 && json_number(body, end, "a", 0.5f) == 0.5f &&
+           json_number(body, end, "b", 0.5f) == 0.5f &&
+           json_number(body, end, "c", 0.5f) == 0.5f &&
+           json_number(body, end, "f", 0.5f) == 1e30f &&
+           json_int(body, end, "e", 5) == INT32_MIN &&
+           json_int(body, end, "g", 5) == 40;
+}
+
 static bool open_refuses_missing_and_bad_files(struct kernel * k) {
     const char * path = "tmp/tests-bad.gguf";
     FILE * file = fopen(path, "wb");
@@ -950,6 +1105,19 @@ static const struct unit units[] = {
       routes_answer_models_and_not_found },
     { "gguf valid refuses cut and lying files",
       gguf_valid_refuses_cut_and_lying_files },
+    { "gguf valid refuses deep arrays", gguf_valid_refuses_deep_arrays },
+    { "small integers keep their sign", small_integers_keep_their_sign },
+    { "scalars past int32 are refused", scalars_past_int32_are_refused },
+    { "arrays of another type are refused",
+      arrays_of_another_type_are_refused },
+    { "table open refuses too many keys", table_open_refuses_too_many_keys },
+    { "config refuses shapes that do not fit",
+      config_refuses_shapes_that_do_not_fit },
+    { "feed refuses a count past int32", feed_refuses_a_count_past_int32 },
+    { "sample without a pick gives a token",
+      sample_without_a_pick_gives_a_token },
+    { "json numbers without a value fall back",
+      json_numbers_without_a_value_fall_back },
     { "open refuses missing and bad files",
       open_refuses_missing_and_bad_files }
 };
