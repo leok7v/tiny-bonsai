@@ -38,6 +38,7 @@ a later prompt that starts with it does not read it again.
     bonsai.swift  the app for macOS and iOS
     index.html    the chat page
     tests.c       the tests; it includes bonsai.c
+    words.h       the word lists of the long talks of the tests
 
 Build with `-DNO_MAIN` to use `bonsai.c` as a library.
 

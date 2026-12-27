@@ -1,6 +1,9 @@
 #define main bonsai_main
 #include "bonsai.c"
 #undef main
+#include "words.h"
+#include <ctype.h>
+#include <strings.h>
 
 enum { WIDTH = 1024, OUTS = 301, ROWS = 7, SAMPLES = 6, DRAWS = 600,
        SMALLEST = 64, CHUNKED = 136, THREADED = 40, GREEDY = 12 };
@@ -1418,9 +1421,359 @@ static int32_t model_run(const char * path) {
     return failed;
 }
 
+enum { TALK_TEXT = 4096, TALK_TURNS = 100, TALK_LIMIT = 200,
+       TALK_SPARE = 16, TALK_CONTEXT = 32768 };
+
+#define THUMB "\xF0\x9F\x91\x8D"
+#define ARRAY(a) ((int32_t)(sizeof (a) / sizeof (a)[0]))
+
+struct list {
+    const char ** item;
+    int32_t count;
+};
+
+struct talk {
+    struct llm * m;
+    int32_t * ids;
+    float * logits;
+    char (* text)[TALK_TEXT];
+    int32_t * tokens;
+    int32_t window;
+    int32_t base;
+    int32_t first;
+    int32_t count;
+    int32_t shifts;
+};
+
+struct fact {
+    int32_t name;
+    int32_t thing;
+    int32_t told;
+    int32_t last;
+};
+
+static uint64_t talk_random(uint64_t * state) {
+    *state += 0x9E3779B97F4A7C15ull;
+    uint64_t z = *state;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+
+static int32_t below(uint64_t * state, int32_t n) {
+    return (int32_t)(talk_random(state) % (uint64_t)(n > 0 ? n : 1));
+}
+
+static bool one_token(struct talk * t, const char * word) {
+    char form[TALK_SPARE * 8];
+    int32_t ones = 0;
+    for (int32_t i = 0; i < 4; i++) {
+        snprintf(form, sizeof form, "%s%s", i < 2 ? "" : " ", word);
+        char * head = form + (i < 2 ? 0 : 1);
+        *head = (char)(i % 2 == 0 ? *head : toupper((unsigned char)*head));
+        ones += llm_encode(t->m, form, t->ids, TALK_SPARE) == 1 ? 1 : 0;
+    }
+    return ones == 4;
+}
+
+static bool listed(const char * const * all, int32_t count,
+                   const char * word) {
+    int32_t i = 0;
+    while (i < count && strcasecmp(all[i], word) != 0) {
+        i++;
+    }
+    return i < count;
+}
+
+static struct list words_kept(struct talk * t, const char * const * all,
+                              int32_t count, bool things) {
+    struct list kept = { .item = calloc((size_t)count, sizeof(char *)) };
+    for (int32_t i = 0; kept.item != NULL && i < count; i++) {
+        if (one_token(t, all[i]) &&
+            (things || !listed(words_things, ARRAY(words_things), all[i]))) {
+            kept.item[kept.count] = all[i];
+            kept.count++;
+        }
+    }
+    return kept;
+}
+
+static int32_t talk_fed(struct talk * t, const char * text) {
+    const int32_t n = llm_encode(t->m, text, t->ids, llm_capacity(t->m));
+    return n <= llm_capacity(t->m) && llm_feed(t->m, t->ids, n, t->logits) ?
+           n : 0;
+}
+
+static int32_t talk_used(const struct talk * t) {
+    int32_t sum = t->base;
+    for (int32_t i = t->first; i < t->count; i++) {
+        sum += t->tokens[i];
+    }
+    return sum;
+}
+
+static bool oldest_dropped(struct talk * t, int32_t need) {
+    const int32_t room = need + t->window / 4;
+    const int32_t goal = t->window - t->window / 4;
+    const int32_t before = t->first;
+    const bool full = talk_used(t) + room > t->window;
+    while (full && t->first < t->count && talk_used(t) + room > goal) {
+        t->first++;
+    }
+    t->shifts += t->first > before ? 1 : 0;
+    return t->first > before;
+}
+
+static void talk_room(struct talk * t, const char * head, int32_t need) {
+    if (oldest_dropped(t, need)) {
+        llm_reset(t->m);
+        talk_fed(t, head);
+        for (int32_t i = t->first; i < t->count; i++) {
+            talk_fed(t, t->text[i]);
+        }
+    }
+}
+
+static void talk_lay(struct talk * t, const char * head, const char * text) {
+    snprintf(t->text[t->count], TALK_TEXT, "%s", text);
+    t->tokens[t->count] = llm_encode(t->m, text, t->ids, llm_capacity(t->m));
+    talk_room(t, head, t->tokens[t->count]);
+    t->count++;
+    talk_fed(t, text);
+}
+
+static int32_t fact_asked(uint64_t * random, const struct fact * facts,
+                          int32_t known, int32_t turn) {
+    const int32_t want = below(random, turn);
+    const int32_t start = below(random, known);
+    int32_t best = start;
+    for (int32_t i = 1; i < known; i++) {
+        const int32_t k = (start + i) % known;
+        best = abs(turn - facts[k].last - want) <
+               abs(turn - facts[best].last - want) ? k : best;
+    }
+    return best;
+}
+
+static void fact_say(char * text, const struct list * names,
+                     const struct list * things, const struct fact * f,
+                     uint64_t * random) {
+    const char * thing = things->item[f->thing];
+    int32_t at = snprintf(text, TALK_TEXT, "<|im_start|>user\n%s has %s %s.",
+                          names->item[f->name],
+                          strchr("aeiou", thing[0]) != NULL ? "an" : "a",
+                          thing);
+    for (int32_t i = 0; i < 8; i++) {
+        at += snprintf(text + at, (size_t)(TALK_TEXT - at), " %s",
+                       words_filler[below(random, ARRAY(words_filler))]);
+    }
+    snprintf(text + at, (size_t)(TALK_TEXT - at), " Reply " THUMB
+             ".<|im_end|>\n<|im_start|>assistant\n" THUMB "<|im_end|>\n");
+}
+
+static int32_t option_of(struct talk * t, const char * thing) {
+    char form[TALK_SPARE * 8];
+    int32_t id = 0;
+    snprintf(form, sizeof form, " %s", thing);
+    llm_encode(t->m, form, &id, 1);
+    return id;
+}
+
+static int32_t best_thing(struct talk * t, const struct list * things) {
+    int32_t best = 0;
+    for (int32_t i = 1; i < things->count; i++) {
+        best = t->logits[option_of(t, things->item[i])] >
+               t->logits[option_of(t, things->item[best])] ? i : best;
+    }
+    return best;
+}
+
+static bool fact_ask(struct talk * t, const char * head,
+                     const struct list * names, const struct list * things,
+                     const struct fact * f, int32_t turn) {
+    const char * name = names->item[f->name];
+    const char * thing = things->item[f->thing];
+    char question[TALK_TEXT / 2];
+    char answer[TALK_SPARE * 8];
+    snprintf(question, sizeof question, "<|im_start|>user\nWhat does %s "
+             "have? One word.<|im_end|>\n<|im_start|>assistant\n%s%s's "
+             "thing is the", name, thinkless, name);
+    snprintf(answer, sizeof answer, " %s<|im_end|>\n", thing);
+    snprintf(t->text[t->count], TALK_TEXT, "%s%s", question, answer);
+    t->tokens[t->count] = llm_encode(t->m, t->text[t->count], t->ids,
+                                     llm_capacity(t->m));
+    talk_room(t, head, t->tokens[t->count]);
+    talk_fed(t, question);
+    const int32_t got = best_thing(t, things);
+    printf("recall %3d ctx %5d back %3d %s want %s got %s %s\n", turn,
+           llm_position(t->m), turn - f->last, name, thing,
+           things->item[got], f->told >= t->first ? "kept" : "dropped");
+    talk_fed(t, answer);
+    t->count++;
+    return got == f->thing;
+}
+
+static void names_shuffle(struct list * names, uint64_t * random) {
+    for (int32_t i = names->count - 1; i > 0; i--) {
+        const int32_t j = below(random, i + 1);
+        const char * name = names->item[i];
+        names->item[i] = names->item[j];
+        names->item[j] = name;
+    }
+}
+
+static int32_t recall(struct talk * t, const struct list * names,
+                      const struct list * things, int32_t turns) {
+    static const char head[] = "<|im_start|>system\nI will tell you what "
+        "people have. Reply " THUMB " to facts. When I ask what someone "
+        "has, reply with one word: the thing.<|im_end|>\n";
+    struct fact facts[TALK_TURNS] = { 0 };
+    int32_t right[2] = { 0, 0 };
+    int32_t asked[2] = { 0, 0 };
+    char text[TALK_TEXT];
+    uint64_t random = 1;
+    t->base = talk_fed(t, head);
+    for (int32_t turn = 1; t->base > 0 && turn <= turns; turn++) {
+        struct fact * said = &facts[turn - 1];
+        *said = (struct fact){ .name = turn - 1, .last = turn,
+                               .thing = below(&random, things->count) };
+        fact_say(text, names, things, said, &random);
+        said->told = t->count;
+        talk_lay(t, head, text);
+        struct fact * f = &facts[fact_asked(&random, facts, turn, turn)];
+        const bool kept = f->told >= t->first;
+        right[kept] += fact_ask(t, head, names, things, f, turn) ? 1 : 0;
+        asked[kept]++;
+        f->told = t->count - 1;
+        f->last = turn;
+    }
+    printf("recall window %d: kept %d/%d, dropped %d/%d, shifts %d\n",
+           t->window, right[1], asked[1], right[0], asked[0], t->shifts);
+    return right[1];
+}
+
+static bool capital_named(const char * text, const char * capital) {
+    const char * form = capital;
+    bool found = false;
+    while (!found && *form != 0) {
+        const size_t length = strcspn(form, "|");
+        size_t at = 0;
+        while (text[at] != 0 &&
+               (strncasecmp(text + at, form, length) != 0 ||
+                (at > 0 && isalnum((unsigned char)text[at - 1])))) {
+            at++;
+        }
+        found = text[at] != 0;
+        form += length + (form[length] == '|' ? 1 : 0);
+    }
+    return found;
+}
+
+static bool capital_ask(struct talk * t, const char * country,
+                        const char * capital) {
+    const char * roles[2 * ARRAY(words_capitals) + 2] = { "system" };
+    const char * contents[2 * ARRAY(words_capitals) + 2] = {
+        "You are a helpful assistant. Today is 2026-12-25." };
+    struct collect said = { 0 };
+    const struct llm_reply r = greedy_reply(&said, TALK_LIMIT);
+    int32_t count = 1;
+    snprintf(t->text[TALK_TURNS + t->count], TALK_TEXT, "What is the "
+             "capital of %s? Answer in two short sentences.", country);
+    oldest_dropped(t, llm_encode(t->m, t->text[TALK_TURNS + t->count],
+                                 t->ids, TALK_SPARE) + TALK_SPARE);
+    for (int32_t i = t->first; i <= t->count; i++) {
+        roles[count] = "user";
+        contents[count] = t->text[TALK_TURNS + i];
+        roles[count + 1] = "assistant";
+        contents[count + 1] = t->text[i];
+        count += 2;
+    }
+    const int32_t before = talk_used(t);
+    const int32_t made = llm_chat(t->m, roles, contents, count - 1, &r);
+    const bool right = made > 0 && said.text.data != NULL &&
+                       capital_named(said.text.data, capital);
+    snprintf(t->text[t->count], TALK_TEXT, "%s",
+             said.text.data != NULL ? said.text.data : "");
+    t->tokens[t->count] = llm_position(t->m) - before;
+    printf("capital %2d ctx %5d gap %5d %s %s\n", t->count + 1,
+           llm_position(t->m), t->m->gap, right ? "right" : "WRONG", country);
+    t->count++;
+    free(said.text.data);
+    return right;
+}
+
+static int32_t capitals(struct talk * t) {
+    int32_t right = 0;
+    for (int32_t i = 0; i < ARRAY(words_capitals); i++) {
+        right += capital_ask(t, words_capitals[i][0], words_capitals[i][1]) ?
+                 1 : 0;
+    }
+    printf("capitals window %d context %d: %d/%d right, shifts %d, gap %d\n",
+           t->window, llm_capacity(t->m), right, ARRAY(words_capitals),
+           t->shifts, t->m->gap);
+    return right;
+}
+
+static int32_t talk_run(const char * path, int32_t context, int32_t window,
+                        bool chat, int32_t turns) {
+    struct talk t = { .m = llm_open(path, context, 0), .window = window };
+    t.ids = malloc(TALK_CONTEXT * sizeof(int32_t));
+    t.text = calloc(2 * TALK_TURNS, TALK_TEXT);
+    t.tokens = calloc(2 * TALK_TURNS, sizeof(int32_t));
+    t.logits = t.m != NULL ? malloc((size_t)llm_vocab(t.m) * sizeof(float)) :
+               NULL;
+    struct list names = { 0 };
+    struct list things = { 0 };
+    const bool ready = t.logits != NULL && t.ids != NULL && t.text != NULL &&
+                       t.tokens != NULL;
+    if (ready && !chat) {
+        names = words_kept(&t, words_names, ARRAY(words_names), false);
+        things = words_kept(&t, words_things, ARRAY(words_things), true);
+        uint64_t random = 7;
+        names_shuffle(&names, &random);
+        printf("recall: %d names and %d things of one token\n", names.count,
+               things.count);
+    }
+    const int32_t asked = turns < names.count ? turns : names.count;
+    const bool scored = ready && (chat ? capitals(&t) >= 0 :
+                        things.count > 1 && recall(&t, &names, &things,
+                                                   asked) >= 0);
+    const int32_t reached = scored ? talk_used(&t) : 0;
+    free(names.item);
+    free(things.item);
+    free(t.logits);
+    free(t.ids);
+    free(t.text);
+    free(t.tokens);
+    llm_close(t.m);
+    return reached;
+}
+
+static int32_t window_of(int32_t reached) {
+    const int32_t third = reached / 3 / 128 * 128;
+    return third > 512 ? third : 512;
+}
+
+static int32_t talks_run(const char * path) {
+    const int32_t told = talk_run(path, TALK_CONTEXT, TALK_CONTEXT, false,
+                                  TALK_TURNS);
+    const int32_t asked = told > 0 ?
+        talk_run(path, TALK_CONTEXT, window_of(told), false, TALK_TURNS) : 0;
+    const int32_t chatted = talk_run(path, TALK_CONTEXT, TALK_CONTEXT, true,
+                                     0);
+    const int32_t exact = chatted > 0 ?
+        talk_run(path, TALK_CONTEXT, window_of(chatted), true, 0) : 0;
+    const int32_t soft = chatted > 0 ?
+        talk_run(path, window_of(chatted), TALK_CONTEXT, true, 0) : 0;
+    return told > 0 && asked > 0 && chatted > 0 && exact > 0 && soft > 0 ?
+           0 : 1;
+}
+
 int main(int argc, const char * argv[]) {
-    const int32_t failed = units_run() +
-                           model_run(argc > 1 ? argv[1] : "");
+    const char * path = argc > 1 ? argv[1] : "";
+    const bool full = argc > 2 && strcmp(argv[2], "--full") == 0;
+    const int32_t failed = units_run() + model_run(path) +
+                           (full ? talks_run(path) : 0);
     printf("tests: %d failed\n", failed);
     return failed == 0 ? 0 : 1;
 }
