@@ -1622,8 +1622,8 @@ static void names_shuffle(struct list * names, uint64_t * random) {
     }
 }
 
-static int32_t recall(struct talk * t, const struct list * names,
-                      const struct list * things, int32_t turns) {
+static bool recall(struct talk * t, const struct list * names,
+                   const struct list * things, int32_t turns) {
     static const char head[] = "<|im_start|>system\nI will tell you what "
         "people have. Reply " THUMB " to facts. When I ask what someone "
         "has, reply with one word: the thing.<|im_end|>\n";
@@ -1641,15 +1641,17 @@ static int32_t recall(struct talk * t, const struct list * names,
         said->told = t->count;
         talk_lay(t, head, text);
         struct fact * f = &facts[fact_asked(&random, facts, turn, turn)];
+        const bool got = fact_ask(t, head, names, things, f, turn);
         const bool kept = f->told >= t->first;
-        right[kept] += fact_ask(t, head, names, things, f, turn) ? 1 : 0;
+        right[kept] += got ? 1 : 0;
         asked[kept]++;
         f->told = t->count - 1;
         f->last = turn;
     }
     printf("recall window %d: kept %d/%d, dropped %d/%d, shifts %d\n",
            t->window, right[1], asked[1], right[0], asked[0], t->shifts);
-    return right[1];
+    return asked[1] > 0 && right[1] * 10 >= asked[1] * 7 &&
+           right[0] * 10 <= asked[0] * 2;
 }
 
 static bool capital_named(const char * text, const char * capital) {
@@ -1702,7 +1704,7 @@ static bool capital_ask(struct talk * t, const char * country,
     return right;
 }
 
-static int32_t capitals(struct talk * t) {
+static bool capitals(struct talk * t) {
     int32_t right = 0;
     for (int32_t i = 0; i < ARRAY(words_capitals); i++) {
         right += capital_ask(t, words_capitals[i][0], words_capitals[i][1]) ?
@@ -1711,7 +1713,7 @@ static int32_t capitals(struct talk * t) {
     printf("capitals window %d context %d: %d/%d right, shifts %d, gap %d\n",
            t->window, llm_capacity(t->m), right, ARRAY(words_capitals),
            t->shifts, t->m->gap);
-    return right;
+    return right * 9 >= ARRAY(words_capitals) * 8;
 }
 
 static int32_t talk_run(const char * path, int32_t context, int32_t window,
@@ -1735,9 +1737,9 @@ static int32_t talk_run(const char * path, int32_t context, int32_t window,
                things.count);
     }
     const int32_t asked = turns < names.count ? turns : names.count;
-    const bool scored = ready && (chat ? capitals(&t) >= 0 :
+    const bool scored = ready && (chat ? capitals(&t) :
                         things.count > 1 && recall(&t, &names, &things,
-                                                   asked) >= 0);
+                                                   asked));
     const int32_t reached = scored ? talk_used(&t) : 0;
     free(names.item);
     free(things.item);

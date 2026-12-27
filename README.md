@@ -19,7 +19,8 @@ conversation: a follow-up feeds only the new turn.
 
 `make ios` builds the same app for an iPhone with the model inside. Set
 `DEVELOPMENT_TEAM` in `project.yml` to your own team first. `make test`
-runs `tests.c`.
+runs `tests.c` in under a minute. `make test-full` adds two long talks,
+recall and capitals, with and without a cut, in a few minutes.
 
 Beyond `temperature`, `top_p` and `max_tokens`, a request takes `top_k`,
 `presence_penalty`, `frequency_penalty` and `repetition_penalty`. With
@@ -28,6 +29,10 @@ up to `</think>`. `think_soft` closes the thought at the first new line
 after that many tokens, and `think_hard` closes it at that many.
 `llm_state_save` and `llm_state_load` keep a long prefix in a file, so
 a later prompt that starts with it does not read it again.
+
+A chat that outgrows the context drops its oldest exchanges and goes on.
+The system message and the last question stay. `llm_state_load` refuses
+a file that an older build saved.
 
 ## Files
 
