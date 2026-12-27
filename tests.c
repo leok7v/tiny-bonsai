@@ -1076,6 +1076,215 @@ static bool state_load_refuses_and_keeps_the_model(struct model * t) {
            llm_position(t->m) == count;
 }
 
+static bool mark_pick_takes_the_first_mark_that_frees_enough(
+    struct kernel * k) {
+    const int32_t marks[4] = { 10, 30, 60, 90 };
+    (void)k;
+    return mark_pick(marks, 4, 120, 100) == 1 &&
+           mark_pick(marks, 4, 120, 70) == 2 &&
+           mark_pick(marks, 4, 120, 10) == 3 &&
+           mark_pick(marks, 1, 120, 10) == 0 &&
+           mark_pick(marks, 4, 50, 100) == 0;
+}
+
+static int32_t first_attention(const struct llm * m) {
+    return m->interval - 1;
+}
+
+static bool key_laid(struct llm * m, const int32_t * ids, bool cut,
+                     bool gapless, _Float16 * key) {
+    const size_t row = (size_t)m->kv * sizeof(_Float16);
+    llm_reset(m);
+    const bool laid = llm_feed(m, ids, 40, NULL);
+    if (laid && cut) {
+        rows_cut(m, 8, 24);
+        m->gap = gapless ? 0 : m->gap;
+    }
+    const bool fed = laid && llm_feed(m, ids + 40, 1, NULL);
+    if (fed) {
+        memcpy(key, m->layer[first_attention(m)].keys +
+               (size_t)(m->position - 1) * m->kv, row);
+    }
+    return fed;
+}
+
+static bool cut_keeps_the_position_of_a_new_row(struct model * t) {
+    const size_t row = (size_t)t->m->kv * sizeof(_Float16);
+    _Float16 * plain = malloc(row);
+    _Float16 * shifted = malloc(row);
+    _Float16 * gapless = malloc(row);
+    const bool ready = plain != NULL && shifted != NULL && gapless != NULL &&
+                       encoded(t, story) > 40;
+    const bool laid = ready && key_laid(t->m, t->ids, false, false, plain) &&
+                      key_laid(t->m, t->ids, true, false, shifted) &&
+                      t->m->gap == 16 &&
+                      key_laid(t->m, t->ids, true, true, gapless);
+    const bool same = laid && memcmp(plain, shifted, row) == 0 &&
+                      memcmp(plain, gapless, row) != 0;
+    free(plain);
+    free(shifted);
+    free(gapless);
+    llm_reset(t->m);
+    return same;
+}
+
+static bool cut_moves_the_kept_rows_and_marks(struct model * t) {
+    const size_t row = (size_t)t->m->kv * sizeof(_Float16);
+    const struct layer * y = &t->m->layer[first_attention(t->m)];
+    _Float16 * kept = malloc(16 * row);
+    const bool laid = kept != NULL && encoded(t, story) > 40 &&
+                      logits_of(t->m, t->ids, 40, 40, t->logits);
+    if (laid) {
+        memcpy(kept, y->values + (size_t)24 * t->m->kv, 16 * row);
+        t->m->marked = 3;
+        t->m->marks[0] = 8;
+        t->m->marks[1] = 24;
+        t->m->marks[2] = 32;
+        rows_cut(t->m, 8, 24);
+        marks_drop(t->m, 1, 16);
+    }
+    const bool moved = laid && t->m->position == 24 && t->m->gap == 16 &&
+                       memcmp(kept, y->values + (size_t)8 * t->m->kv,
+                              16 * row) == 0 &&
+                       t->m->marked == 2 && t->m->marks[0] == 8 &&
+                       t->m->marks[1] == 16;
+    free(kept);
+    llm_reset(t->m);
+    return moved;
+}
+
+static bool room_kept(struct llm * m, int32_t marked, int32_t need) {
+    const int32_t position = m->position;
+    m->marked = marked;
+    m->marks[0] = 8;
+    m->marks[1] = 24;
+    room_make(m, need);
+    return m->position == position && m->gap == 0;
+}
+
+static bool nothing_is_cut_without_an_old_exchange(struct model * t) {
+    struct llm * m = llm_open(t->path, SMALLEST, 2);
+    const int32_t count = m != NULL ? encoded(t, story) : 0;
+    const bool laid = count > 40 && llm_feed(m, t->ids, 40, NULL);
+    const bool kept = laid && room_kept(m, 0, 40) && room_kept(m, 1, 40) &&
+                      room_kept(m, 2, 8);
+    llm_close(m);
+    return kept;
+}
+
+static bool feed_refuses_a_position_past_the_context(struct model * t) {
+    struct llm * m = llm_open(t->path, SMALLEST, 2);
+    const int32_t count = m != NULL ? encoded(t, story) : 0;
+    const bool laid = count > 8 && llm_feed(m, t->ids, 8, NULL);
+    if (laid) {
+        m->gap = m->context - 9;
+    }
+    const bool refused = laid && llm_feed(m, t->ids, 1, NULL) &&
+                         !llm_feed(m, t->ids, 1, NULL) &&
+                         llm_position(m) == 9;
+    llm_close(m);
+    return refused;
+}
+
+static bool chat_outgrows_the_context(struct model * t) {
+    enum { TURNS = 12, SMALL_CONTEXT = 256 };
+    static const char * const questions[TURNS] = {
+        "What is the capital of France?", "What is the capital of Germany?",
+        "What is the capital of Italy?", "What is the capital of Spain?",
+        "What is the capital of Japan?", "What is the capital of Egypt?",
+        "What is the capital of Canada?", "What is the capital of Peru?",
+        "What is the capital of Kenya?", "What is the capital of Norway?",
+        "What is the capital of Chile?", "What is the capital of Greece?"
+    };
+    struct llm * m = llm_open(t->path, SMALL_CONTEXT, 0);
+    const char * roles[2 * TURNS + 1] = { "system" };
+    const char * contents[2 * TURNS + 1] = { "Answer in one short sentence." };
+    struct collect said[TURNS];
+    memset(said, 0, sizeof said);
+    int32_t count = 1;
+    int32_t made = 0;
+    for (int32_t i = 0; m != NULL && i < TURNS; i++) {
+        const struct llm_reply r = greedy_reply(&said[i], 24);
+        roles[count] = "user";
+        contents[count] = questions[i];
+        made += llm_chat(m, roles, contents, count + 1, &r) > 0 ? 1 : 0;
+        roles[count + 1] = "assistant";
+        contents[count + 1] = said[i].text.data != NULL ?
+                              said[i].text.data : "";
+        count += 2;
+    }
+    const bool grew = made == TURNS && m->gap > 0 &&
+                      m->position <= SMALL_CONTEXT &&
+                      said[TURNS - 1].text.data != NULL &&
+                      strstr(said[TURNS - 1].text.data, "Athens") != NULL;
+    const bool saved = grew &&
+                       llm_state_save(m, "tmp/tests-shift.bin", "shift");
+    struct llm * fresh = saved ? llm_open(t->path, SMALL_CONTEXT, 0) : NULL;
+    const bool loaded = fresh != NULL &&
+                        llm_state_load(fresh, "tmp/tests-shift.bin",
+                                       "shift") &&
+                        fresh->gap == m->gap &&
+                        fresh->position == m->position &&
+                        fresh->marked == 0;
+    for (int32_t i = 0; i < TURNS; i++) {
+        free(said[i].text.data);
+    }
+    llm_close(fresh);
+    llm_close(m);
+    return loaded;
+}
+
+struct placed {
+    struct collect said;
+    struct llm * m;
+    int32_t first;
+};
+
+static bool placed_sink(void * context, const char * text, int32_t length) {
+    struct placed * p = context;
+    p->first = p->said.calls == 0 ? llm_position(p->m) : p->first;
+    return collect_sink(&p->said, text, length);
+}
+
+static bool reply_runs_past_the_context(struct model * t) {
+    enum { SMALL_CONTEXT = 128, LONG = 120 };
+    struct llm * m = llm_open(t->path, SMALL_CONTEXT, 0);
+    struct collect first = { 0 };
+    struct placed second = { .m = m };
+    const struct llm_reply short_reply = greedy_reply(&first, 8);
+    struct llm_reply long_reply = greedy_reply(NULL, LONG);
+    const char * roles[] = { "user", "assistant", "user" };
+    const char * contents[] = { "Say hello.", "",
+                                ("Write a long story about a lighthouse "
+                                 "keeper.") };
+    long_reply.sink = placed_sink;
+    long_reply.context = &second;
+    const bool said = m != NULL &&
+                      llm_chat(m, roles, contents, 1, &short_reply) > 0;
+    contents[1] = first.text.data != NULL ? first.text.data : "";
+    const int32_t made = said ? llm_chat(m, roles, contents, 3, &long_reply) :
+                         0;
+    const bool ran = made + second.first > SMALL_CONTEXT + 1 &&
+                     m->position <= SMALL_CONTEXT;
+    free(first.text.data);
+    free(second.said.text.data);
+    llm_close(m);
+    return ran;
+}
+
+static bool older_state_is_refused(struct model * t) {
+    const char * path = "tmp/tests-state.bin";
+    const bool saved = state_save(t, path);
+    FILE * file = saved ? fopen(path, "r+b") : NULL;
+    const bool written = file != NULL && fwrite("bonsai1", 1, 8, file) == 8;
+    if (file != NULL) {
+        fclose(file);
+    }
+    const int32_t position = llm_position(t->m);
+    return written && !llm_state_load(t->m, path, "rules") &&
+           llm_position(t->m) == position;
+}
+
 static const struct unit units[] = {
     { "trit positions cover the block once",
       trit_positions_cover_the_block_once },
@@ -1092,6 +1301,8 @@ static const struct unit units[] = {
     { "sample top k keeps k tokens", sample_top_k_keeps_k_tokens },
     { "sample top p cuts the tail", sample_top_p_cuts_the_tail },
     { "penalties follow their formulas", penalties_follow_their_formulas },
+    { "mark pick takes the first mark that frees enough",
+      mark_pick_takes_the_first_mark_that_frees_enough },
     { "utf8 whole holds back cut characters",
       utf8_whole_holds_back_cut_characters },
     { "bytes grow and stay terminated", bytes_grow_and_stay_terminated },
@@ -1146,7 +1357,18 @@ static const struct check checks[] = {
     { "think budget closes and answers", think_budget_closes_and_answers },
     { "state load resumes the same text", state_load_resumes_the_same_text },
     { "state load refuses and keeps the model",
-      state_load_refuses_and_keeps_the_model }
+      state_load_refuses_and_keeps_the_model },
+    { "cut keeps the position of a new row",
+      cut_keeps_the_position_of_a_new_row },
+    { "cut moves the kept rows and marks",
+      cut_moves_the_kept_rows_and_marks },
+    { "nothing is cut without an old exchange",
+      nothing_is_cut_without_an_old_exchange },
+    { "feed refuses a position past the context",
+      feed_refuses_a_position_past_the_context },
+    { "chat outgrows the context", chat_outgrows_the_context },
+    { "reply runs past the context", reply_runs_past_the_context },
+    { "older state is refused", older_state_is_refused }
 };
 
 static int32_t report(const char * name, bool passed, double started) {

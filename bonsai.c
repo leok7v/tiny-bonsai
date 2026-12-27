@@ -34,7 +34,7 @@ enum { BLOCK = 128, BLOCK_BYTES = 28, PACKED = 26, VALUES = 256, F32 = 0,
        PTQ1_0 = 143, STRING = 8, ARRAY = 9, I32 = 5, WORD = 256, NAME = 96,
        WIDTHS = 8, CONTEXT = 65536, SPINS = 100000, READ = 512,
        WRITE = 128, CHUNK = 128, TILE = 4, PIECE = 256, SMALL = 65536,
-       SLAB = 512, DIGITS = 5, LANES = 32, NEST = 8 };
+       SLAB = 512, DIGITS = 5, LANES = 32, NEST = 8, MARKS = 512 };
 
 static const int32_t scalar_bytes[13] = { 1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8,
                                           8, 8 };
@@ -176,6 +176,10 @@ struct llm {
     int32_t vocab;
     int32_t capacity;
     int32_t position;
+    int32_t gap;
+    int32_t drafts;
+    int32_t marked;
+    int32_t marks[MARKS];
     int32_t widths[WIDTHS];
     int32_t width_count;
     float * signs;
@@ -473,6 +477,7 @@ static void scalar_read(struct llm * m, const uint8_t * key, uint64_t size,
         { "qwen35.ssm.conv_kernel", &m->kernel },
         { "qwen35.full_attention_interval", &m->interval },
         { "qwen35.context_length", &m->context },
+        { "qwen35.nextn_predict_layers", &m->drafts },
         { "prism.hadamard.block_size", &m->had },
         { "prism.hadamard.gdn_v_grouped", &m->grouped },
         { "general.alignment", &m->alignment }
@@ -593,6 +598,8 @@ static int32_t shape(int64_t n) {
 
 static void config_derive(struct llm * m, int32_t context) {
     const int32_t wanted = context > 0 ? context : CONTEXT;
+    m->layers = m->drafts <= 0 ? m->layers :
+                m->drafts < m->layers ? m->layers - m->drafts : 0;
     m->key = shape((int64_t)m->dstate * m->scans);
     m->value = shape((int64_t)m->dstate * m->vheads);
     m->conv = shape(2 * (int64_t)m->key + m->value);
@@ -1538,8 +1545,10 @@ static void attention(struct llm * m, struct layer * y, int32_t rows) {
     norm(w->q, w->q, y->q_norm, rows * m->heads, m->head, m->eps);
     norm(w->ks, w->ks, y->k_norm, rows * m->groups, m->head, m->eps);
     for (int32_t r = 0; r < rows; r++) {
-        rope(m, w->q + (size_t)r * m->wide, m->heads, m->position + r);
-        rope(m, w->ks + (size_t)r * m->kv, m->groups, m->position + r);
+        rope(m, w->q + (size_t)r * m->wide, m->heads,
+             m->position + m->gap + r);
+        rope(m, w->ks + (size_t)r * m->kv, m->groups,
+             m->position + m->gap + r);
     }
     for (int32_t i = 0; i < rows * m->kv; i++) {
         keys[i] = (_Float16)w->ks[i];
@@ -1624,6 +1633,8 @@ void llm_reset(struct llm * m) {
         }
     }
     m->position = 0;
+    m->gap = 0;
+    m->marked = 0;
     m->fed.length = 0;
 }
 
@@ -1634,7 +1645,8 @@ bool llm_feed(struct llm * m, const int32_t * ids, int32_t count,
         valid++;
     }
     const bool fits = count > 0 && valid == count &&
-                      count <= m->capacity - m->position;
+                      count <= m->capacity - m->position &&
+                      (int64_t)m->position + m->gap + count <= m->context;
     for (int32_t at = 0; at < count && fits; at += CHUNK) {
         const int32_t rows = count - at < CHUNK ? count - at : CHUNK;
         forward(m, ids + at, rows, at + rows == count ? logits : NULL);
@@ -2075,29 +2087,169 @@ static void chat_render(struct bytes * out, const char * const * roles,
     bytes_add(out, think ? "<think>\n" : thinkless);
 }
 
-static bool chat_feed(struct llm * m, const struct bytes * prompt) {
-    const bool kept = m->fed.length == 0 ||
-                      (m->fed.length < prompt->length &&
-                       memcmp(m->fed.data, prompt->data, m->fed.length) == 0);
-    const size_t done = kept ? m->fed.length : 0;
-    const char * rest = prompt->data + done;
-    const int32_t room = m->capacity - (kept ? m->position : 0);
-    const int32_t count = prompt->length - done < INT32_MAX ?
-                          llm_encode(m, rest, m->ids, m->capacity) : 0;
-    const bool fits = 0 < count && count <= room;
-    if (fits && !kept) {
-        llm_reset(m);
+static bool user_at(const struct bytes * b, size_t at) {
+    static const char tag[] = "<|im_start|>user\n";
+    return b->length - at >= sizeof tag - 1 &&
+           memcmp(b->data + at, tag, sizeof tag - 1) == 0;
+}
+
+static size_t user_next(const struct bytes * b, size_t from) {
+    size_t at = from;
+    while (at < b->length && !user_at(b, at)) {
+        at++;
     }
-    const bool fed = fits && llm_feed(m, m->ids, count, m->logits);
+    return at;
+}
+
+static int32_t part_count(struct llm * m, const struct bytes * b, size_t from,
+                          size_t to) {
+    char * part = malloc(to - from + 1);
+    int32_t count = INT32_MAX;
+    if (part != NULL) {
+        memcpy(part, b->data + from, to - from);
+        part[to - from] = 0;
+        count = llm_encode(m, part, m->ids, m->capacity);
+    }
+    free(part);
+    return count;
+}
+
+static int32_t mark_pick(const int32_t * marks, int32_t count, int64_t used,
+                         int64_t goal) {
+    int32_t i = 0;
+    while (i + 1 < count && used - ((int64_t)marks[i] - marks[0]) > goal) {
+        i++;
+    }
+    return i;
+}
+
+static void marks_drop(struct llm * m, int32_t first, int32_t cut) {
+    const int32_t count = m->marked - first;
+    for (int32_t i = 0; i < count; i++) {
+        const int32_t mark = m->marks[first + i];
+        m->marks[i] = mark > cut ? mark - cut : 0;
+    }
+    m->marked = count;
+}
+
+static void rows_cut(struct llm * m, int32_t a, int32_t b) {
+    const size_t row = (size_t)m->kv * sizeof(_Float16);
+    const size_t moved = (size_t)(m->position - b) * row;
+    for (int32_t l = 0; l < m->layers; l++) {
+        if (!recurrent(m, l)) {
+            struct layer * y = &m->layer[l];
+            memmove(y->keys + (size_t)a * m->kv, y->keys + (size_t)b * m->kv,
+                    moved);
+            memmove(y->values + (size_t)a * m->kv,
+                    y->values + (size_t)b * m->kv, moved);
+        }
+    }
+    m->position -= b - a;
+    m->gap += b - a;
+}
+
+static void room_make(struct llm * m, int32_t need) {
+    const int64_t used = (int64_t)m->position + need;
+    if (used > m->capacity && m->marked > 0 && m->marked <= MARKS &&
+        m->gap >= 0 && used + m->gap <= m->context) {
+        const int32_t pick = mark_pick(m->marks, m->marked, used,
+                                       m->capacity / 2);
+        const int32_t a = m->marks[0];
+        const int32_t b = m->marks[pick];
+        if (0 <= a && a < b && b <= m->position &&
+            used - (b - a) <= m->capacity) {
+            rows_cut(m, a, b);
+            marks_drop(m, pick, b - a);
+        }
+    }
+}
+
+static void marks_note(struct llm * m, const struct bytes * b, size_t from) {
+    size_t at = user_next(b, from);
+    int64_t row = (int64_t)m->position - part_count(m, b, at, b->length);
+    while (at < b->length) {
+        const size_t next = user_next(b, at + 1);
+        if (0 <= row && row <= INT32_MAX && m->marked < MARKS) {
+            m->marks[m->marked] = (int32_t)row;
+            m->marked++;
+        }
+        row += part_count(m, b, at, next);
+        at = next;
+    }
+}
+
+static bool room_feed(struct llm * m, const int32_t * ids, int32_t count,
+                      float * logits) {
+    if (count > 0) {
+        room_make(m, count);
+    }
+    return llm_feed(m, ids, count, logits);
+}
+
+static bool text_feed(struct llm * m, const char * text, float * logits) {
+    const int32_t count = llm_encode(m, text, m->ids, m->capacity);
+    return count <= m->capacity && room_feed(m, m->ids, count, logits);
+}
+
+static bool prompt_extend(struct llm * m, const struct bytes * prompt) {
+    const size_t from = m->fed.length;
+    const bool fed = text_feed(m, prompt->data + from, m->logits);
     if (fed) {
-        bytes_add(&m->fed, rest);
+        bytes_add(&m->fed, prompt->data + from);
+        marks_note(m, prompt, from);
     }
     return fed;
 }
 
+static size_t keep_from(struct llm * m, const struct bytes * b,
+                        size_t first) {
+    int64_t count = part_count(m, b, 0, b->length);
+    const int64_t goal = count > m->capacity ? m->capacity / 2 : m->capacity;
+    size_t from = first;
+    size_t next = user_next(b, first < b->length ? first + 1 : first);
+    while (count > goal && next < b->length) {
+        count -= part_count(m, b, from, next);
+        from = next;
+        next = user_next(b, next + 1);
+    }
+    return from;
+}
+
+static int32_t text_fit(struct llm * m, const struct bytes * b, size_t first,
+                        size_t from) {
+    const int32_t head = part_count(m, b, 0, first);
+    const int32_t rest = head <= m->capacity ?
+        llm_encode(m, b->data + from, m->ids + head, m->capacity - head) :
+        INT32_MAX;
+    const int64_t need = (int64_t)head + rest;
+    return need > 0 && need <= m->capacity ? (int32_t)need : 0;
+}
+
+static bool prompt_reread(struct llm * m, const struct bytes * prompt) {
+    const size_t first = user_next(prompt, 0);
+    const size_t from = keep_from(m, prompt, first);
+    const int32_t count = text_fit(m, prompt, first, from);
+    if (count > 0) {
+        llm_reset(m);
+    }
+    const bool fed = count > 0 && llm_feed(m, m->ids, count, m->logits);
+    if (fed) {
+        bytes_add(&m->fed, prompt->data);
+        marks_note(m, prompt, from);
+    }
+    return fed;
+}
+
+static bool chat_feed(struct llm * m, const struct bytes * prompt) {
+    const bool kept = m->fed.length == 0 ||
+                      (m->fed.length < prompt->length &&
+                       memcmp(m->fed.data, prompt->data, m->fed.length) == 0);
+    return prompt->length < INT32_MAX &&
+           ((kept && prompt_extend(m, prompt)) || prompt_reread(m, prompt));
+}
+
 static void chat_close(struct llm * m, const struct bytes * text) {
-    const int32_t count = llm_encode(m, "<|im_end|>\n", m->ids, m->capacity);
-    if (llm_feed(m, m->ids, count, NULL)) {
+    if (text_feed(m, "<|im_end|>\n", NULL)) {
         bytes_push(&m->fed, text->data, text->length);
         bytes_add(&m->fed, "<|im_end|>\n");
     } else {
@@ -2144,9 +2296,7 @@ static bool turn_send(const struct llm_reply * r, struct turn * t) {
 
 static bool think_close(struct llm * m, const struct llm_reply * r,
                         struct turn * t, const char * close) {
-    const int32_t count = llm_encode(m, close, m->ids, m->capacity);
-    const bool fed = count <= m->capacity &&
-                     llm_feed(m, m->ids, count, m->logits);
+    const bool fed = text_feed(m, close, m->logits);
     t->thinking = false;
     if (fed) {
         bytes_add(&t->text, close);
@@ -2195,7 +2345,7 @@ static int32_t chat_reply(struct llm * m, const struct llm_reply * r) {
     bytes_add(&t.text, "");
     int32_t token = turn_next(m, r, &t);
     while (alive && count < r->limit && !llm_end(m, token) &&
-           llm_feed(m, &token, 1, m->logits)) {
+           room_feed(m, &token, 1, m->logits)) {
         alive = turn_take(m, r, &t, token);
         token = turn_next(m, r, &t);
         count++;
@@ -2231,6 +2381,7 @@ struct state_head {
     int32_t position;
     uint64_t model;
     uint64_t fed;
+    uint64_t gap;
 };
 
 static void layer_blobs(struct llm * m, int32_t l, int32_t position,
@@ -2277,11 +2428,12 @@ static bool state_io(struct llm * m, FILE * file, int32_t position,
 
 static struct state_head state_head_of(const struct llm * m,
                                        const char * key) {
-    struct state_head h = { .magic = "bonsai1",
+    struct state_head h = { .magic = "bonsai2",
                             .key = hash((const uint8_t *)key,
                                         (int32_t)strlen(key)),
                             .position = m->position, .model = m->size,
-                            .fed = m->fed.length };
+                            .fed = m->fed.length,
+                            .gap = (uint64_t)m->gap };
     return h;
 }
 
@@ -2308,6 +2460,8 @@ static bool state_fits(struct llm * m, const struct state_head * h,
            memcmp(h->magic, want.magic, sizeof h->magic) == 0 &&
            h->key == want.key && h->model == want.model &&
            h->position >= 0 && h->position <= m->capacity &&
+           h->position <= m->context &&
+           h->gap <= (uint64_t)(m->context - h->position) &&
            h->fed < (uint64_t)info.st_size &&
            state_bytes(m, h->position, h->fed) == (uint64_t)info.st_size;
 }
@@ -2322,6 +2476,7 @@ static bool state_read(struct llm * m, FILE * file,
     if (read) {
         bytes_push(&m->fed, text, (size_t)h->fed);
         m->position = h->position;
+        m->gap = (int32_t)h->gap;
     } else {
         llm_reset(m);
     }
