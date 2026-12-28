@@ -1131,6 +1131,59 @@ static bool cut_keeps_the_position_of_a_new_row(struct model * t) {
     return same;
 }
 
+static uint8_t * blobs_copy(struct llm * m) {
+    uint8_t * copy = malloc((size_t)state_bytes(m, m->position, 0));
+    size_t at = 0;
+    for (int32_t l = 0; copy != NULL && l < m->layers; l++) {
+        void * blob[2];
+        size_t size[2];
+        layer_blobs(m, l, m->position, blob, size);
+        for (int32_t k = 0; k < 2; k++) {
+            memcpy(copy + at, blob[k], size[k]);
+            at += size[k];
+        }
+    }
+    return copy;
+}
+
+static bool blob_kept(const uint8_t * old, const uint8_t * now, size_t size,
+                      size_t row, bool scan) {
+    return scan ? memcmp(old, now, size) == 0 :
+           memcmp(old, now, 8 * row) == 0 &&
+           memcmp(old + 24 * row, now + 8 * row, 16 * row) == 0;
+}
+
+static bool blobs_kept(struct llm * m, const uint8_t * old) {
+    const size_t row = (size_t)m->kv * sizeof(_Float16);
+    size_t at = 0;
+    int32_t kept = 0;
+    for (int32_t l = 0; l < m->layers; l++) {
+        void * blob[2];
+        size_t size[2];
+        layer_blobs(m, l, m->position, blob, size);
+        const bool scan = recurrent(m, l);
+        for (int32_t k = 0; k < 2; k++) {
+            kept += blob_kept(old + at, blob[k], size[k], row, scan) ? 1 : 0;
+            at += scan ? size[k] : size[k] + 16 * row;
+        }
+    }
+    return kept == 2 * m->layers;
+}
+
+static bool cut_leaves_the_state_and_moves_every_kept_row(struct model * t) {
+    const bool laid = encoded(t, story) > 40 &&
+                      logits_of(t->m, t->ids, 40, 40, t->logits);
+    uint8_t * old = laid ? blobs_copy(t->m) : NULL;
+    if (old != NULL) {
+        rows_cut(t->m, 8, 24);
+    }
+    const bool kept = old != NULL && t->m->position == 24 &&
+                      blobs_kept(t->m, old);
+    free(old);
+    llm_reset(t->m);
+    return kept;
+}
+
 static bool cut_moves_the_kept_rows_and_marks(struct model * t) {
     const size_t row = (size_t)t->m->kv * sizeof(_Float16);
     const struct layer * y = &t->m->layer[first_attention(t->m)];
@@ -1189,9 +1242,10 @@ static bool feed_refuses_a_position_past_the_context(struct model * t) {
     return refused;
 }
 
-static bool chat_outgrows_the_context(struct model * t) {
-    enum { TURNS = 12, SMALL_CONTEXT = 256 };
-    static const char * const questions[TURNS] = {
+enum { SHIFT_TURNS = 12, SHIFT_CONTEXT = 256 };
+
+static int32_t capitals_said(struct llm * m, struct collect * said) {
+    static const char * const questions[SHIFT_TURNS] = {
         "What is the capital of France?", "What is the capital of Germany?",
         "What is the capital of Italy?", "What is the capital of Spain?",
         "What is the capital of Japan?", "What is the capital of Egypt?",
@@ -1199,14 +1253,12 @@ static bool chat_outgrows_the_context(struct model * t) {
         "What is the capital of Kenya?", "What is the capital of Norway?",
         "What is the capital of Chile?", "What is the capital of Greece?"
     };
-    struct llm * m = llm_open(t->path, SMALL_CONTEXT, 0);
-    const char * roles[2 * TURNS + 1] = { "system" };
-    const char * contents[2 * TURNS + 1] = { "Answer in one short sentence." };
-    struct collect said[TURNS];
-    memset(said, 0, sizeof said);
+    const char * roles[2 * SHIFT_TURNS + 1] = { "system" };
+    const char * contents[2 * SHIFT_TURNS + 1] = {
+        "Answer in one short sentence." };
     int32_t count = 1;
     int32_t made = 0;
-    for (int32_t i = 0; m != NULL && i < TURNS; i++) {
+    for (int32_t i = 0; m != NULL && i < SHIFT_TURNS; i++) {
         const struct llm_reply r = greedy_reply(&said[i], 24);
         roles[count] = "user";
         contents[count] = questions[i];
@@ -1216,23 +1268,35 @@ static bool chat_outgrows_the_context(struct model * t) {
                               said[i].text.data : "";
         count += 2;
     }
-    const bool grew = made == TURNS && m->gap > 0 &&
-                      m->position <= SMALL_CONTEXT &&
-                      said[TURNS - 1].text.data != NULL &&
-                      strstr(said[TURNS - 1].text.data, "Athens") != NULL;
-    const bool saved = grew &&
-                       llm_state_save(m, "tmp/tests-shift.bin", "shift");
-    struct llm * fresh = saved ? llm_open(t->path, SMALL_CONTEXT, 0) : NULL;
+    return made;
+}
+
+static bool gap_reloads(struct model * t, struct llm * m) {
+    const bool saved = llm_state_save(m, "tmp/tests-shift.bin", "shift");
+    struct llm * fresh = saved ? llm_open(t->path, SHIFT_CONTEXT, 0) : NULL;
     const bool loaded = fresh != NULL &&
                         llm_state_load(fresh, "tmp/tests-shift.bin",
                                        "shift") &&
                         fresh->gap == m->gap &&
                         fresh->position == m->position &&
                         fresh->marked == 0;
-    for (int32_t i = 0; i < TURNS; i++) {
+    llm_close(fresh);
+    return loaded;
+}
+
+static bool chat_outgrows_the_context(struct model * t) {
+    struct llm * m = llm_open(t->path, SHIFT_CONTEXT, 0);
+    struct collect said[SHIFT_TURNS];
+    memset(said, 0, sizeof said);
+    const char * last = capitals_said(m, said) == SHIFT_TURNS ?
+                        said[SHIFT_TURNS - 1].text.data : NULL;
+    const bool grew = last != NULL && m->gap > 0 &&
+                      m->position <= SHIFT_CONTEXT &&
+                      strstr(last, "Athens") != NULL;
+    const bool loaded = grew && gap_reloads(t, m);
+    for (int32_t i = 0; i < SHIFT_TURNS; i++) {
         free(said[i].text.data);
     }
-    llm_close(fresh);
     llm_close(m);
     return loaded;
 }
@@ -1365,6 +1429,8 @@ static const struct check checks[] = {
       cut_keeps_the_position_of_a_new_row },
     { "cut moves the kept rows and marks",
       cut_moves_the_kept_rows_and_marks },
+    { "cut leaves the state and moves every kept row",
+      cut_leaves_the_state_and_moves_every_kept_row },
     { "nothing is cut without an old exchange",
       nothing_is_cut_without_an_old_exchange },
     { "feed refuses a position past the context",
