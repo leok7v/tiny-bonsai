@@ -1638,15 +1638,18 @@ void llm_reset(struct llm * m) {
     m->fed.length = 0;
 }
 
+static bool room_for(const struct llm * m, int32_t count) {
+    return count <= m->capacity - m->position &&
+           (int64_t)m->position + m->gap + count <= m->context;
+}
+
 bool llm_feed(struct llm * m, const int32_t * ids, int32_t count,
               float * logits) {
     int32_t valid = 0;
     while (valid < count && ids[valid] >= 0 && ids[valid] < m->vocab) {
         valid++;
     }
-    const bool fits = count > 0 && valid == count &&
-                      count <= m->capacity - m->position &&
-                      (int64_t)m->position + m->gap + count <= m->context;
+    const bool fits = count > 0 && valid == count && room_for(m, count);
     for (int32_t at = 0; at < count && fits; at += CHUNK) {
         const int32_t rows = count - at < CHUNK ? count - at : CHUNK;
         forward(m, ids + at, rows, at + rows == count ? logits : NULL);
@@ -2078,7 +2081,8 @@ static void chat_render(struct bytes * out, const char * const * roles,
         bytes_add(out, roles[i]);
         bytes_add(out, "\n");
         if (strcmp(roles[i], "assistant") == 0) {
-            bytes_add(out, thinkless);
+            bytes_add(out, strstr(contents[i], "</think>") != NULL ?
+                           "<think>\n" : thinkless);
         }
         bytes_add(out, contents[i]);
         bytes_add(out, "<|im_end|>\n");
@@ -2179,24 +2183,40 @@ static void marks_note(struct llm * m, const struct bytes * b, size_t from) {
 }
 
 static bool room_feed(struct llm * m, const int32_t * ids, int32_t count,
-                      float * logits) {
+                      int32_t spare, float * logits) {
     if (count > 0) {
-        room_make(m, count);
+        room_make(m, count + spare);
     }
-    return llm_feed(m, ids, count, logits);
+    return room_for(m, count + spare) && llm_feed(m, ids, count, logits);
 }
 
-static bool text_feed(struct llm * m, const char * text, float * logits) {
+static bool text_feed(struct llm * m, const char * text, int32_t spare,
+                      float * logits) {
     const int32_t count = llm_encode(m, text, m->ids, m->capacity);
-    return count <= m->capacity && room_feed(m, m->ids, count, logits);
+    return count <= m->capacity &&
+           room_feed(m, m->ids, count, spare, logits);
+}
+
+static const char * const chat_end = "<|im_end|>\n";
+
+static int32_t close_count(struct llm * m) {
+    return llm_encode(m, chat_end, m->ids, m->capacity);
 }
 
 static bool prompt_extend(struct llm * m, const struct bytes * prompt) {
     const size_t from = m->fed.length;
-    const bool fed = text_feed(m, prompt->data + from, m->logits);
+    const int32_t spare = close_count(m);
+    const int32_t marked = m->marked;
+    if (user_at(prompt, from) && m->marked < MARKS) {
+        m->marks[m->marked] = m->position;
+        m->marked++;
+    }
+    const bool fed = text_feed(m, prompt->data + from, spare, m->logits);
     if (fed) {
         bytes_add(&m->fed, prompt->data + from);
-        marks_note(m, prompt, from);
+        marks_note(m, prompt, from + 1);
+    } else {
+        m->marked = marked;
     }
     return fed;
 }
@@ -2249,9 +2269,9 @@ static bool chat_feed(struct llm * m, const struct bytes * prompt) {
 }
 
 static void chat_close(struct llm * m, const struct bytes * text) {
-    if (text_feed(m, "<|im_end|>\n", NULL)) {
+    if (text_feed(m, chat_end, 0, NULL)) {
         bytes_push(&m->fed, text->data, text->length);
-        bytes_add(&m->fed, "<|im_end|>\n");
+        bytes_add(&m->fed, chat_end);
     } else {
         llm_reset(m);
     }
@@ -2266,6 +2286,7 @@ struct turn {
     size_t sent;
     int32_t * counts;
     int32_t thought;
+    int32_t spare;
     bool thinking;
 };
 
@@ -2296,7 +2317,7 @@ static bool turn_send(const struct llm_reply * r, struct turn * t) {
 
 static bool think_close(struct llm * m, const struct llm_reply * r,
                         struct turn * t, const char * close) {
-    const bool fed = text_feed(m, close, m->logits);
+    const bool fed = text_feed(m, close, t->spare, m->logits);
     t->thinking = false;
     if (fed) {
         bytes_add(&t->text, close);
@@ -2339,13 +2360,13 @@ static int32_t turn_next(struct llm * m, const struct llm_reply * r,
 
 static int32_t chat_reply(struct llm * m, const struct llm_reply * r) {
     struct turn t = { .counts = calloc((size_t)m->vocab, sizeof(int32_t)),
-                      .thinking = r->think };
+                      .spare = close_count(m), .thinking = r->think };
     int32_t count = 0;
     bool alive = true;
     bytes_add(&t.text, "");
     int32_t token = turn_next(m, r, &t);
     while (alive && count < r->limit && !llm_end(m, token) &&
-           room_feed(m, &token, 1, m->logits)) {
+           room_feed(m, &token, 1, t.spare, m->logits)) {
         alive = turn_take(m, r, &t, token);
         token = turn_next(m, r, &t);
         count++;
